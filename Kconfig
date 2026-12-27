@@ -1,0 +1,34 @@
+# Copyright (c) 2023-2024 Nordic Semiconductor ASA
+# SPDX-License-Identifier: Apache-2.0
+
+# Source common USB sample options used to initialize new experimental USB
+# device stack. The scope of these options is limited to USB samples in project
+# tree, you cannot use them in your own application.
+source "samples/subsys/usb/common/Kconfig.sample_usbd"
+
+source "Kconfig.zephyr"
+
+config UAC_DK_CODEC
+    bool
+    default y
+    select HW_CODEC_CIRRUS_LOGIC
+
+config CS47L63_THREAD_PRIO
+    int
+    default 5
+config CS47L63_STACK_SIZE
+    int
+    default 2048
+config CS47L63_LOG_LEVEL
+    int
+    default 3
+config AUDIO_SAMPLE_RATE_48000_HZ
+    bool
+    default y
+config DK_VOLUME
+    int "CS47L63 volume code (0..98)"
+    range 0 98
+    default 72
+config DK_MIC_RIGHT
+    bool "Capture second I2S slot"
+    default n
