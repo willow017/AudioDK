@@ -7,79 +7,139 @@
 #include <zephyr/dt-bindings/usb/audio.h>
 
 / {
-	uac2_headset: usb_audio2 {
-		compatible = "zephyr,uac2";
-		status = "okay";
-		full-speed;
-		high-speed;
-		audio-function = <AUDIO_FUNCTION_HEADSET>;
+    uac2_headset: usb_audio2 {
+        compatible = "zephyr,uac2";
+        status = "okay";
 
-		uac_aclk: aclk {
-			compatible = "zephyr,uac2-clock-source";
-			clock-type = "internal-programmable";
-			frequency-control = "host-programmable";
-			sampling-frequencies = <48000>;
-		};
+        full-speed;
+        high-speed;
 
-		out_terminal: out_terminal {
-			compatible = "zephyr,uac2-input-terminal";
-			clock-source = <&uac_aclk>;
-			terminal-type = <USB_TERMINAL_STREAMING>;
-			front-left;
-			front-right;
-		};
+        audio-function = <AUDIO_FUNCTION_HEADSET>;
 
-		headphones_output: headphones {
-			compatible = "zephyr,uac2-output-terminal";
-			data-source = <&out_terminal>;
-			clock-source = <&uac_aclk>;
-			terminal-type = <BIDIRECTIONAL_TERMINAL_HEADSET>;
-			assoc-terminal = <&mic_input>;
-		};
+        /*
+         * Audio clock source
+         */
+        uac_aclk: aclk {
+            compatible = "zephyr,uac2-clock-source";
 
-		mic_input: microphone {
-			compatible = "zephyr,uac2-input-terminal";
-			clock-source = <&uac_aclk>;
-			terminal-type = <BIDIRECTIONAL_TERMINAL_HEADSET>;
-			/* Circular reference, macros will figure it out and
-			 * provide correct associated terminal ID because the
-			 * terminals associations are always 1-to-1.
-			 *
-			 * assoc-terminal = <&headphones_output>;
-			 */
-			front-left;
-		};
+            clock-type = "internal-programmable";
 
-		in_terminal: in_terminal {
-			compatible = "zephyr,uac2-output-terminal";
-			data-source = <&mic_input>;
-			clock-source = <&uac_aclk>;
-			terminal-type = <USB_TERMINAL_STREAMING>;
-		};
+            frequency-control = "host-programmable";
 
-		as_iso_out: out_interface {
-			compatible = "zephyr,uac2-audio-streaming";
-			linked-terminal = <&out_terminal>;
-			implicit-feedback;
-			subslot-size = <2>;
-			bit-resolution = <16>;
-		};
+            sampling-frequencies = <48000>;
+        };
 
-		as_iso_in: in_interface {
-			compatible = "zephyr,uac2-audio-streaming";
-			linked-terminal = <&in_terminal>;
-			implicit-feedback;
-			subslot-size = <2>;
-			bit-resolution = <16>;
-		};
-	};
+        /*
+         * USB playback input terminal
+         * Stereo, front left and front right
+         */
+        out_terminal: out_terminal {
+            compatible = "zephyr,uac2-input-terminal";
+
+            clock-source = <&uac_aclk>;
+
+            terminal-type = <USB_TERMINAL_STREAMING>;
+
+            front-left;
+            front-right;
+        };
+
+        /*
+         * Headphone master volume and mute control
+         *
+         * Channel 0: Master
+         * Channel 1: Left
+         * Channel 2: Right
+         */
+        headphone_fu: headphone_feature_unit {
+            compatible = "zephyr,uac2-feature-unit";
+
+            data-source = <&out_terminal>;
+
+            mute-control = "host-programmable";
+
+            volume-control = "host-programmable";
+        };
+
+        /*
+         * Headphone output terminal
+         */
+        headphones_output: headphones {
+            compatible = "zephyr,uac2-output-terminal";
+
+            data-source = <&headphone_fu>;
+
+            clock-source = <&uac_aclk>;
+
+            terminal-type = <BIDIRECTIONAL_TERMINAL_HEADSET>;
+
+            assoc-terminal = <&mic_input>;
+        };
+
+        /*
+         * Microphone input terminal
+         */
+        mic_input: microphone {
+            compatible = "zephyr,uac2-input-terminal";
+
+            clock-source = <&uac_aclk>;
+
+            terminal-type = <BIDIRECTIONAL_TERMINAL_HEADSET>;
+
+            front-left;
+        };
+
+        /*
+         * USB capture output terminal
+         */
+        in_terminal: in_terminal {
+            compatible = "zephyr,uac2-output-terminal";
+
+            data-source = <&mic_input>;
+
+            clock-source = <&uac_aclk>;
+
+            terminal-type = <USB_TERMINAL_STREAMING>;
+        };
+
+        /*
+         * USB playback streaming interface
+         */
+        as_iso_out: out_interface {
+            compatible = "zephyr,uac2-audio-streaming";
+
+            linked-terminal = <&out_terminal>;
+
+            implicit-feedback;
+
+            subslot-size = <2>;
+
+            bit-resolution = <16>;
+        };
+
+        /*
+         * USB capture streaming interface
+         */
+        as_iso_in: in_interface {
+            compatible = "zephyr,uac2-audio-streaming";
+
+            linked-terminal = <&in_terminal>;
+
+            implicit-feedback;
+
+            subslot-size = <2>;
+
+            bit-resolution = <16>;
+        };
+    };
 };
 
-
-/* nRF5340 Audio DK - I2S configuration */
+/*
+ * nRF5340 Audio DK - I2S configuration
+ */
 i2s_rxtx: &i2s0 {
-	clock-source = "ACLK";
-	status = "okay";
+    clock-source = "ACLK";
+    status = "okay";
 };
 
 &clock {

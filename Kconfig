@@ -1,9 +1,6 @@
 # Copyright (c) 2023-2024 Nordic Semiconductor ASA
 # SPDX-License-Identifier: Apache-2.0
 
-# Source common USB sample options used to initialize new experimental USB
-# device stack. The scope of these options is limited to USB samples in project
-# tree, you cannot use them in your own application.
 source "samples/subsys/usb/common/Kconfig.sample_usbd"
 
 source "Kconfig.zephyr"
@@ -16,19 +13,52 @@ config UAC_DK_CODEC
 config CS47L63_THREAD_PRIO
     int
     default 5
+
 config CS47L63_STACK_SIZE
     int
     default 2048
+
 config CS47L63_LOG_LEVEL
     int
     default 3
+
 config AUDIO_SAMPLE_RATE_48000_HZ
     bool
     default y
+
+menu "Audio DK USB Audio Settings"
+
+config DK_USB_VOLUME_MAX
+    int "Maximum CS47L63 USB playback volume"
+    range 1 128
+    default 98
+    help
+      Maximum CS47L63 output volume register value.
+      Each step represents 0.5 dB.
+
+      0   = -64 dB
+      72  = -28 dB
+      98  = -15 dB
+      128 =   0 dB
+
 config DK_VOLUME
-    int "CS47L63 volume code (0..98)"
-    range 0 98
+    int "Default CS47L63 playback volume"
+    range 0 DK_USB_VOLUME_MAX
     default 72
+    help
+      Initial headphone volume register value.
+      The USB host can adjust this value at runtime.
+
+config DK_USB_VOLUME_DELAY_MS
+    int "USB volume update delay in milliseconds"
+    range 0 20
+    default 2
+    help
+      Delay before applying the requested USB volume
+      through the system workqueue.
+
 config DK_MIC_RIGHT
     bool "Capture second I2S slot"
     default n
+
+endmenu
