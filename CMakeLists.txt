@@ -23,6 +23,8 @@ target_sources(app PRIVATE
   src/dk_codec.c
   src/dk_clock.c
   src/usb_volume.c
+  src/headset_hid.c
+  src/headset_controls.c
 )
 
 target_include_directories(app PRIVATE

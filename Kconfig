@@ -61,4 +61,29 @@ config DK_MIC_RIGHT
     bool "Capture second I2S slot"
     default n
 
+config DK_KEY_DOUBLE_CLICK_MS
+    int "Call and media multi-click window (ms)"
+    range 100 600
+    default 300
+
+config DK_KEY_LONG_PRESS_MS
+    int "Hold / resume and speaker mute threshold (ms)"
+    range 700 3000
+    default 1000
+
+config DK_KEY_REPEAT_DELAY_MS
+    int "Volume key repeat delay (ms)"
+    range 200 1500
+    default 500
+
+config DK_KEY_REPEAT_PERIOD_MS
+    int "Volume key repeat period (ms)"
+    range 50 500
+    default 100
+
+config DK_CALL_CONFIRM_TIMEOUT_MS
+    int "Wait for host call status (ms)"
+    range 500 10000
+    default 2000
+
 endmenu

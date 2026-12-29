@@ -11,6 +11,7 @@
 #include "feedback.h"
 #include "dk_codec.h"
 #include "dk_clock.h"
+#include "headset_hid.h"
 static atomic_t usb_busy, read_wait;
 #include "pcm.h"
 #include <zephyr/sys/atomic.h>
@@ -479,7 +480,12 @@ static void process_mic_data(const struct device *dev, struct usb_i2s_ctx *ctx)
 		k_mem_slab_free(&i2s_rx_slab, mic_buf);
 		return;
 	}
-	memcpy(packet, mic_buf, bytes_out);
+	/* Keep the implicit feedback stream running even when muted. */
+	if (headset_mic_muted()) {
+		memset(packet, 0, bytes_out);
+	} else {
+		memcpy(packet, mic_buf, bytes_out);
+	}
 	k_mem_slab_free(&i2s_rx_slab, mic_buf);
 	if (usbd_uac2_send(dev, MICROPHONE_IN_TERMINAL_ID, packet, bytes_out) < 0) {
 		atomic_inc(&failures);
@@ -625,6 +631,12 @@ int main(void)
 	main_ctx.fb = feedback_init();
 
 	usbd_uac2_set_ops(dev, &usb_audio_ops, &main_ctx);
+
+	ret = headset_hid_init();
+	if (ret) {
+		LOG_ERR("Headset HID initialization failed: %d", ret);
+		return ret;
+	}
 
 	sample_usbd = sample_usbd_init_device(NULL);
 	if (sample_usbd == NULL) {

@@ -6,7 +6,20 @@
 
 #include <zephyr/dt-bindings/usb/audio.h>
 
+&{/buttons} {
+    debounce-interval-ms = <20>;
+};
+
 / {
+    headset_hid: headset_hid {
+        compatible = "zephyr,hid-device";
+        label = "Audio DK Headset Control";
+        protocol-code = "none";
+        in-report-size = <8>;
+        in-polling-period-us = <1000>;
+        /* Host LED reports use SET_REPORT on EP0. */
+    };
+
     uac2_headset: usb_audio2 {
         compatible = "zephyr,uac2";
         status = "okay";
