@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.20.0)
 
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 
-project(uac2_implicit_feedback)
+project(audiodk_uac2)
 
 # ----------------------------------------------------------
 # USB common sample initialization
@@ -20,6 +20,7 @@ include(
 
 target_sources(app PRIVATE
   src/main.c
+  src/adaptive_playback.c
   src/dk_codec.c
   src/dk_clock.c
   src/usb_volume.c

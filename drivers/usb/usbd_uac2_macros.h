@@ -627,11 +627,16 @@
 #define AS_IS_SOF_SYNCHRONIZED(node)						\
 	CLK_IS_SOF_SYNCHRONIZED(AS_CLK_SOURCE(node))
 
+/* Audio DK performs rate matching in the playback FIFO. Only this OUT
+ * interface is adaptive. Leave the generic explicit-feedback path intact.
+ */
+#define AS_IS_ADAPTIVE_OUT(node) DT_SAME_NODE(node, DT_NODELABEL(as_iso_out))
+
 #define AS_HAS_EXPLICIT_FEEDBACK_ENDPOINT(node)					\
 	UTIL_AND(UTIL_AND(AS_HAS_ISOCHRONOUS_DATA_ENDPOINT(node),		\
 			UTIL_NOT(DT_PROP(node, implicit_feedback))),		\
 		UTIL_AND(UTIL_NOT(AS_IS_SOF_SYNCHRONIZED(node)),		\
-			AS_IS_USB_ISO_OUT(node)))
+			UTIL_AND(AS_IS_USB_ISO_OUT(node), UTIL_NOT(AS_IS_ADAPTIVE_OUT(node)))))
 
 #define AS_INTERFACE_NUM_ENDPOINTS(node)					\
 	(AS_HAS_ISOCHRONOUS_DATA_ENDPOINT(node) +				\
@@ -713,7 +718,7 @@
 #define AS_HS_DATA_EP_BINTERVAL(node)						\
 	USB_HS_ISO_EP_INTERVAL(DT_PROP_OR(node, polling_period_us, 125))
 
-/* Asynchronous endpoints needs space for 1 extra sample */
+/* Allow one extra sample for non-synchronous endpoints. */
 #define AS_SAMPLES_PER_FRAME(node)						\
 	(((ROUND_UP(AS_CLK_MAX_FREQUENCY(node), 1000) / 1000)			\
 	  << (AS_FS_DATA_EP_BINTERVAL(node) - 1)) +				\
@@ -725,15 +730,16 @@
 	 UTIL_NOT(AS_IS_SOF_SYNCHRONIZED(node)))
 
 #define AS_DATA_EP_SYNC_TYPE(node)						\
-	COND_CODE_1(AS_IS_SOF_SYNCHRONIZED(node), (0x3 << 2), (0x1 << 2))
+	COND_CODE_1(AS_IS_ADAPTIVE_OUT(node), (0x2 << 2), (\
+		COND_CODE_1(AS_IS_SOF_SYNCHRONIZED(node), (0x3 << 2), (0x1 << 2))))
 
 #define AS_DATA_EP_USAGE_TYPE(node)						\
 	COND_CODE_1(UTIL_AND(DT_PROP(node, implicit_feedback),			\
 		UTIL_NOT(AS_IS_USB_ISO_OUT(node))), (0x2 << 4), (0x0 << 4))
 
 #define AS_DATA_EP_ATTR(node)							\
-	USB_EP_TYPE_ISO | AS_DATA_EP_SYNC_TYPE(node) |				\
-	AS_DATA_EP_USAGE_TYPE(node)
+	(USB_EP_TYPE_ISO | AS_DATA_EP_SYNC_TYPE(node) |				\
+	AS_DATA_EP_USAGE_TYPE(node))
 
 #define AS_FS_DATA_EP_MAX_PACKET_SIZE(node)					\
 	AUDIO_STREAMING_NUM_SPATIAL_LOCATIONS(node) *				\

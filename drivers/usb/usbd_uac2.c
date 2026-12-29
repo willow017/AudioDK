@@ -18,12 +18,20 @@
 #include <zephyr/drivers/usb/udc.h>
 
 #include "usbd_uac2_macros.h"
+
 #include <errno.h>
 
 #include "usb_volume.h"
 
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(usbd_uac2, CONFIG_USBD_UAC2_LOG_LEVEL);
+
+BUILD_ASSERT(AS_DATA_EP_ATTR(DT_NODELABEL(as_iso_out)) == 0x09,
+	     "Playback must use adaptive ISO OUT");
+BUILD_ASSERT(AS_DATA_EP_ATTR(DT_NODELABEL(as_iso_in)) == 0x05,
+	     "Microphone must use asynchronous ISO IN");
+BUILD_ASSERT(AS_INTERFACE_NUM_ENDPOINTS(DT_NODELABEL(as_iso_out)) == 1,
+	     "nRF5340 has no spare ISO IN endpoint for explicit feedback");
 
 #define DT_DRV_COMPAT zephyr_uac2
 

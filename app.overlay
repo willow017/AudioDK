@@ -116,14 +116,12 @@
         };
 
         /*
-         * USB playback streaming interface
+         * Adaptive OUT (local UAC2 driver, no feedback endpoint)
          */
         as_iso_out: out_interface {
             compatible = "zephyr,uac2-audio-streaming";
 
             linked-terminal = <&out_terminal>;
-
-            implicit-feedback;
 
             subslot-size = <2>;
 
@@ -131,14 +129,12 @@
         };
 
         /*
-         * USB capture streaming interface
+         * Asynchronous IN (ordinary microphone data)
          */
         as_iso_in: in_interface {
             compatible = "zephyr,uac2-audio-streaming";
 
             linked-terminal = <&in_terminal>;
-
-            implicit-feedback;
 
             subslot-size = <2>;
 

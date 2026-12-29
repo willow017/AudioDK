@@ -9,6 +9,7 @@
 
 #include <sample_usbd.h>
 #include "feedback.h"
+#include "adaptive_playback.h"
 #include "dk_codec.h"
 #include "dk_clock.h"
 #include "headset_hid.h"
@@ -16,6 +17,7 @@ static atomic_t usb_busy, read_wait;
 #include "pcm.h"
 #include <zephyr/sys/atomic.h>
 #include <hal/nrf_i2s.h>
+static atomic_t fifo_empty, fifo_full, fifo_level;
 static atomic_t out_bytes, in_bytes, hp_peak, mic_l, mic_r, failures;
 static void record_peak(atomic_t *peak, int value)
 {
@@ -65,7 +67,6 @@ struct usb_i2s_ctx {
 	bool microphone_enabled;
 	bool i2s_started;
 	bool rx_started;
-	bool usb_data_received;
 	bool microframes;
 	/* Counter used to determine when to start I2S and then when to start
 	 * sending RX packets to host. Overflows are not a problem because this
@@ -73,6 +74,7 @@ struct usb_i2s_ctx {
 	 */
 	uint8_t i2s_counter;
 	struct feedback_ctx *fb;
+	struct adaptive_playback playback;
 
 	/* Leftover samples from I2S receive buffer, already compacted to mono,
 	 * that were not sent to host. The buffer, if not NULL, is allocated
@@ -92,6 +94,27 @@ struct usb_i2s_ctx {
 	uint32_t minus_ones;
 };
 
+static void reset_audio(struct usb_i2s_ctx *ctx, bool write_failed)
+{
+	/* On underrun nrfx may already have stopped and uninitialized I2S.
+	 * PREPARE purges an errored stream. DROP handles a live/full queue.
+	 */
+	if (!write_failed ||
+	    i2s_trigger(ctx->i2s_dev, I2S_DIR_BOTH, I2S_TRIGGER_PREPARE) != 0) {
+		i2s_trigger(ctx->i2s_dev, I2S_DIR_BOTH, I2S_TRIGGER_DROP);
+	}
+	ctx->i2s_started = false;
+	ctx->rx_started = false;
+	ctx->i2s_counter = 0;
+	ctx->plus_ones = ctx->minus_ones = 0;
+	playback_reset(&ctx->playback);
+	if (ctx->pending_mic_buf) {
+		k_mem_slab_free(&i2s_rx_slab, ctx->pending_mic_buf);
+		ctx->pending_mic_buf = NULL;
+		ctx->pending_mic_samples = 0;
+	}
+}
+
 static void uac2_terminal_update_cb(const struct device *dev, uint8_t terminal,
 				    bool enabled, bool microframes,
 				    void *user_data)
@@ -103,22 +126,15 @@ static void uac2_terminal_update_cb(const struct device *dev, uint8_t terminal,
 
 	if (terminal == HEADPHONES_OUT_TERMINAL_ID) {
 		ctx->headphones_enabled = enabled;
+		playback_reset(&ctx->playback);
 	} else if (terminal == MICROPHONE_IN_TERMINAL_ID) {
 		ctx->microphone_enabled = enabled;
 	}
 
-	if (ctx->i2s_started && !ctx->headphones_enabled &&
-	    !ctx->microphone_enabled) {
-		i2s_trigger(ctx->i2s_dev, I2S_DIR_BOTH, I2S_TRIGGER_DROP);
-		ctx->i2s_started = false;
-		ctx->rx_started = false;
-		ctx->i2s_counter = 0;
-		ctx->plus_ones = ctx->minus_ones = 0;
-		if (ctx->pending_mic_samples) {
-			k_mem_slab_free(&i2s_rx_slab, ctx->pending_mic_buf);
-			ctx->pending_mic_buf = NULL;
-			ctx->pending_mic_samples = 0;
-		}
+	/* Also discard queued startup blocks if stopped before I2S START. */
+	if (!ctx->headphones_enabled && !ctx->microphone_enabled &&
+	    (ctx->i2s_started || ctx->i2s_counter)) {
+		reset_audio(ctx, false);
 	}
 }
 
@@ -139,8 +155,7 @@ static void *uac2_get_recv_buf(const struct device *dev, uint8_t terminal,
 	void *buf = NULL;
 	int ret;
 
-	if (terminal == HEADPHONES_OUT_TERMINAL_ID) {
-		__ASSERT_NO_MSG(size <= MAX_BLOCK_SIZE);
+	if (terminal == HEADPHONES_OUT_TERMINAL_ID && size <= MAX_BLOCK_SIZE) {
 
 		if (!ctx->headphones_enabled) {
 			LOG_ERR("Buffer request on disabled terminal");
@@ -160,74 +175,46 @@ static void uac2_data_recv_cb(const struct device *dev, uint8_t terminal,
 			      void *buf, uint16_t size, void *user_data)
 {
 	struct usb_i2s_ctx *ctx = user_data;
-	int nominal = nominal_samples_per_sof(ctx);
-	int ret;
 
-	ctx->usb_data_received = true;
-
-	if (!ctx->headphones_enabled && !ctx->microphone_enabled) {
-		k_mem_slab_free(&i2s_tx_slab, buf);
-		return;
-	}
-
-	if (size) {
-		atomic_add(&out_bytes, size);
-		record_peak(&hp_peak, audio_playback_process(buf, size/4));
-	}
-	if (!size) {
-		/* This code path is expected when host only records microphone
-		 * data and is not streaming any audio to the headphones. Simply
-		 * transmit as many zero-filled samples were last sent to allow
-		 * the feedback regulator to work.
-		 *
-		 * When host is streaming audio, this can be a transient error.
-		 * While the "feedback regulator delay" is likely to differ,
-		 * it is still probably best to just zero-fill last sent number
-		 * of samples. If we overcompensate as a result, the situation
-		 * will stabilize after a while anyway.
-		 *
-		 * In either case, we have to keep I2S going and the only way
-		 * we can control the SOF to I2S offset is by varying the number
-		 * of samples sent.
-		 */
-		if (ctx->plus_ones & 1) {
-			size = (nominal + 1) * BYTES_PER_SLOT;
-		} else if (ctx->minus_ones & 1) {
-			size = (nominal - 1) * BYTES_PER_SLOT;
+	/* USB completions can bunch up. Only the SOF callback clocks I2S. */
+	if (ctx->headphones_enabled && size) {
+		if (size > MAX_BLOCK_SIZE || size % BYTES_PER_SLOT) {
+			atomic_inc(&failures);
 		} else {
-			size = nominal * BYTES_PER_SLOT;
+			unsigned frames = size / BYTES_PER_SLOT;
+
+			atomic_add(&out_bytes, size);
+			record_peak(&hp_peak, audio_playback_process(buf, frames));
+			if (!playback_push(&ctx->playback, buf, frames)) {
+				atomic_inc(&fifo_full);
+			}
 		}
-		memset(buf, 0, size);
 	}
+	k_mem_slab_free(&i2s_tx_slab, buf);
+}
 
-	LOG_DBG("Received %d data to input terminal %d", size, terminal);
+static bool queue_i2s(struct usb_i2s_ctx *ctx, unsigned frames)
+{
+	void *block;
 
-	ret = i2s_write(ctx->i2s_dev, buf, size);
-	if (ret < 0) {
+	if (k_mem_slab_alloc(&i2s_tx_slab, &block, K_NO_WAIT)) {
 		atomic_inc(&failures);
-		ctx->i2s_started = false;
-		ctx->rx_started = false;
-		ctx->i2s_counter = 0;
-		ctx->plus_ones = ctx->minus_ones = 0;
-		if (ctx->pending_mic_samples) {
-			k_mem_slab_free(&i2s_rx_slab, ctx->pending_mic_buf);
-			ctx->pending_mic_buf = NULL;
-			ctx->pending_mic_samples = 0;
-		}
-
-		/* Most likely underrun occurred, prepare I2S restart */
-		i2s_trigger(ctx->i2s_dev, I2S_DIR_BOTH, I2S_TRIGGER_PREPARE);
-
-		ret = i2s_write(ctx->i2s_dev, buf, size);
-		if (ret < 0) {
-			/* Drop data block, will try again on next frame */
-			k_mem_slab_free(&i2s_tx_slab, buf);
-		}
+		return false;
 	}
-
-	if (ret == 0) {
-		ctx->i2s_counter++;
+	/* A closed or priming playback FIFO yields silence during capture. */
+	if (!playback_render(&ctx->playback, block, frames)) {
+		atomic_inc(&fifo_empty);
 	}
+	atomic_set(&fifo_level, ctx->playback.level);
+
+	if (i2s_write(ctx->i2s_dev, block, frames * BYTES_PER_SLOT) < 0) {
+		atomic_inc(&failures);
+		k_mem_slab_free(&i2s_tx_slab, block);
+		reset_audio(ctx, true);
+		return false;
+	}
+	ctx->i2s_counter++;
+	return true;
 }
 
 static void uac2_buf_release_cb(const struct device *dev, uint8_t terminal,
@@ -238,8 +225,10 @@ static void uac2_buf_release_cb(const struct device *dev, uint8_t terminal,
 	}
 }
 
-/* Determine next number of samples to send, called at most once every SOF */
-static int next_mic_num_samples(struct usb_i2s_ctx *ctx)
+/* The local I2S/SOF phase servo controls both DMA directions, including
+ * playback-only operation. No feedback packets are sent to the host.
+ */
+static int next_block_frames(struct usb_i2s_ctx *ctx)
 {
 	int nominal = nominal_samples_per_sof(ctx);
 	int offset = feedback_samples_offset(ctx->fb);
@@ -277,16 +266,15 @@ static int next_mic_num_samples(struct usb_i2s_ctx *ctx)
 	return nominal;
 }
 
-static void process_mic_data(const struct device *dev, struct usb_i2s_ctx *ctx)
+static void process_mic_data(const struct device *dev, struct usb_i2s_ctx *ctx,
+			     int samples_to_send)
 {
 	size_t num_bytes;
 	uint8_t *dst, *src;
 	uint8_t *mic_buf;
 	void *rx_block;
 	int ret;
-	int samples_to_send, mic_samples, rx_samples, leftover_samples;
-
-	samples_to_send = next_mic_num_samples(ctx);
+	int mic_samples, rx_samples, leftover_samples;
 
 	if (ctx->pending_mic_samples >= samples_to_send) {
 		/* No need to fetch new I2S samples, this happens shortly after
@@ -480,7 +468,7 @@ static void process_mic_data(const struct device *dev, struct usb_i2s_ctx *ctx)
 		k_mem_slab_free(&i2s_rx_slab, mic_buf);
 		return;
 	}
-	/* Keep the implicit feedback stream running even when muted. */
+	/* Preserve the asynchronous IN packet cadence while muted. */
 	if (headset_mic_muted()) {
 		memset(packet, 0, bytes_out);
 	} else {
@@ -497,65 +485,26 @@ static void process_mic_data(const struct device *dev, struct usb_i2s_ctx *ctx)
 
 static void uac2_sof(const struct device *dev, void *user_data)
 {
-	ARG_UNUSED(dev);
 	struct usb_i2s_ctx *ctx = user_data;
+	int frames = nominal_samples_per_sof(ctx);
 
+	if (!ctx->headphones_enabled && !ctx->microphone_enabled) {
+		return;
+	}
 	if (ctx->i2s_started) {
 		feedback_process(ctx->fb);
+		frames = next_block_frames(ctx);
+	}
+	if (!queue_i2s(ctx, frames)) {
+		return;
 	}
 
-	/* If we didn't receive data since last SOF but either terminal is
-	 * enabled, then we have to come up with the buffer ourself to keep
-	 * I2S going.
-	 */
-	if (!ctx->usb_data_received &&
-	    (ctx->microphone_enabled || ctx->headphones_enabled)) {
-		/* No data received since last SOF but we have to keep going */
-		void *buf;
-		int ret;
-
-		ret = k_mem_slab_alloc(&i2s_tx_slab, &buf, K_NO_WAIT);
-		if (ret != 0) {
-			buf = NULL;
-		}
-
-		if (buf) {
-			/* Use size 0 to utilize zero-fill functionality */
-			uac2_data_recv_cb(dev, HEADPHONES_OUT_TERMINAL_ID,
-					  buf, 0, user_data);
-		}
-	}
-	ctx->usb_data_received = false;
-
-	/* We want to maintain 3 SOFs delay, i.e. samples received from host
-	 * during SOF n should be transmitted on I2S during SOF n+3. This
-	 * provides enough wiggle room for software scheduling that effectively
-	 * eliminates "buffers not provided in time" problem.
-	 *
-	 * ">= 2" translates into 3 SOFs delay because the timeline is:
-	 * USB SOF n
-	 *   OUT DATA0 n received from host
-	 * USB SOF n+1
-	 *   DATA0 n is available to UDC driver (See Universal Serial Bus
-	 *   Specification Revision 2.0 5.12.5 Data Prebuffering) and copied
-	 *   to I2S buffer before SOF n+2; i2s_counter = 1
-	 *   OUT DATA0 n+1 received from host
-	 * USB SOF n+2
-	 *   DATA0 n+1 is copied; i2s_counter = 2
-	 *   OUT DATA0 n+2 received from host
-	 * USB SOF n+3
-	 *   This function triggers I2S start
-	 *   DATA0 n+2 is copied; i2s_counter is no longer relevant
-	 *   OUT DATA0 n+3 received from host
-	 */
-	if (!ctx->i2s_started &&
-	    (ctx->headphones_enabled || ctx->microphone_enabled) &&
-	    ctx->i2s_counter >= 2) {
+	/* Prefill the DMA queue with two blocks before starting the clocks. */
+	if (!ctx->i2s_started && ctx->i2s_counter >= 2) {
 		int rc = i2s_trigger(ctx->i2s_dev, I2S_DIR_BOTH, I2S_TRIGGER_START);
 		if (rc) {
 			if (atomic_inc(&failures) == 0) LOG_ERR("I2S start %d", rc);
-			i2s_trigger(ctx->i2s_dev, I2S_DIR_BOTH, I2S_TRIGGER_DROP);
-			ctx->i2s_counter = 0;
+			reset_audio(ctx, false);
 			return;
 		}
 		dk_stream_started();
@@ -573,7 +522,7 @@ static void uac2_sof(const struct device *dev, void *user_data)
 	}
 
 	if (ctx->rx_started) {
-		process_mic_data(dev, ctx);
+		process_mic_data(dev, ctx, frames);
 	}
 }
 
@@ -656,8 +605,15 @@ int main(void)
 		int err = atomic_set(&failures, 0);
 		int busy = atomic_set(&usb_busy, 0);
 		int wait = atomic_set(&read_wait, 0);
-		total += err + busy;
-		if (out || in || err || busy || wait) {
+		int under = atomic_set(&fifo_empty, 0);
+		int over = atomic_set(&fifo_full, 0);
+
+		total += err + busy + under + over;
+		if (out || under || over) {
+			LOG_INF("playback fifo=%d under=%d over=%d",
+				(int)atomic_get(&fifo_level), under, over);
+		}
+		if (out || in || err || busy || wait || under || over) {
 			LOG_INF("init=%d RXfree=%u wait=%d busy=%d total=%u",
 				dk_clock_calls(), (unsigned)k_mem_slab_num_free_get(&i2s_rx_slab),
 				wait, busy, total);
