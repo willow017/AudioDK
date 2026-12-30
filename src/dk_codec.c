@@ -10,6 +10,9 @@
 LOG_MODULE_REGISTER(dk_codec, LOG_LEVEL_INF);
 
 static cs47l63_t chip;
+static atomic_t paths, stopped;
+#define HP_PATH BIT(0)
+#define MIC_PATH BIT(1)
 
 /*
  * Write one CS47L63 register.
@@ -73,6 +76,9 @@ int dk_codec_output_set(uint8_t volume, bool mute)
 {
     uint32_t value;
 
+    if (atomic_get(&stopped)) {
+        return -ESHUTDOWN;
+    }
     if (volume > CONFIG_DK_USB_VOLUME_MAX) {
         return -EINVAL;
     }
@@ -241,7 +247,7 @@ int dk_codec_init(void)
 
     LOAD(asp1_enable);
 
-    LOAD(output_enable);
+    LOAD(output_disable);
 
     /*
      * Set initial headphone volume.
@@ -257,9 +263,12 @@ int dk_codec_init(void)
         return rc;
     }
 
-    LOAD(FLL_toggle);
+    rc = write_one(CS47L63_FLL1_CONTROL1, 0);
+    if (rc) {
+        return rc;
+    }
 
-    LOG_INF("ASP1 + HP configured, PDM off, volume=%d",
+    LOG_INF("Codec standby, volume=%d",
             CONFIG_DK_VOLUME);
 
     return 0;
@@ -272,6 +281,9 @@ static void restart(struct k_work *work)
 {
     ARG_UNUSED(work);
 
+    if (!atomic_get(&paths) || atomic_get(&stopped)) {
+        return;
+    }
     int rc = apply(FLL_toggle, ARRAY_SIZE(FLL_toggle));
 
     if (rc) {
@@ -287,4 +299,60 @@ void dk_stream_started(void)
      * USB callback must not sleep or transact on SPI.
      */
     k_work_reschedule(&relock, K_MSEC(8));
+}
+
+/* Serialized with volume, PDM and relock on the system workqueue. */
+static void update_paths(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(path_work, update_paths);
+
+static void update_paths(struct k_work *work)
+{
+    static unsigned applied;
+    static bool retry;
+    unsigned wanted = atomic_get(&paths);
+    int rc = 0;
+
+    if (atomic_get(&stopped)) {
+        return;
+    }
+    if (wanted && (!applied || retry)) {
+        rc = write_one(CS47L63_FLL1_CONTROL1, 1);
+    }
+    if (!rc && (retry || ((applied ^ wanted) & HP_PATH))) {
+        rc = (wanted & HP_PATH) ? apply(output_enable, ARRAY_SIZE(output_enable))
+                                : apply(output_disable, ARRAY_SIZE(output_disable));
+    }
+    if (!wanted) {
+        rc |= write_one(CS47L63_FLL1_CONTROL1, 0);
+    }
+    retry = rc != 0;
+    if (rc) {
+        k_work_schedule(&path_work, K_MSEC(100));
+    } else {
+        applied = wanted;
+    }
+}
+
+void dk_codec_paths(bool playback, bool capture)
+{
+    unsigned wanted = (playback ? HP_PATH : 0) | (capture ? MIC_PATH : 0);
+
+    if (atomic_set(&paths, wanted) != wanted) {
+        k_work_reschedule(&path_work, K_NO_WAIT);
+    }
+}
+
+void dk_codec_shutdown(void)
+{
+    struct k_work_sync sync;
+
+    atomic_set(&stopped, 1);
+    k_work_cancel_delayable_sync(&relock, &sync);
+    k_work_cancel_delayable_sync(&path_work, &sync);
+    k_work_cancel_delayable_sync(&mic_work, &sync);
+    apply(output_disable, ARRAY_SIZE(output_disable));
+    mic_power_down();
+    write_one(CS47L63_ASP1_ENABLES1, 0);
+    write_one(CS47L63_FLL1_CONTROL1, 0);
+    write_one(CS47L63_GPIO10_CTRL1, 0);
 }

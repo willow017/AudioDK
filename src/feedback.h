@@ -8,11 +8,13 @@
 #define FEEDBACK_H_
 
 #include <stdint.h>
+#include <stdbool.h>
 
 /* This sample is currently supporting only 48 kHz sample rate. */
 #define SAMPLE_RATE         48000
 
 struct feedback_ctx *feedback_init(void);
+void feedback_enable(bool enable);
 void feedback_reset_ctx(struct feedback_ctx *ctx);
 void feedback_process(struct feedback_ctx *ctx);
 void feedback_start(struct feedback_ctx *ctx, int i2s_blocks_queued,

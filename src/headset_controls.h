@@ -3,6 +3,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#define HEADSET_POWER_HOLD_MS 3000
+
 enum report_id { CONSUMER = 1, PHONE = 2 };
 enum consumer_bits {
 	VOL_UP = 1, VOL_DOWN = 2, SPEAKER_MUTE = 4, PLAY_PAUSE = 8,
@@ -30,6 +32,7 @@ struct headset {
 	bool recording, local_mute, host_mute, call_waiting;
 	bool pressed[BUTTON_COUNT];
 	int64_t deadline[BUTTON_COUNT];
+	int64_t media_down_at;
 	int64_t second_click_until;
 	bool second_click;
 	uint8_t media_clicks;

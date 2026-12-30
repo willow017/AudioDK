@@ -74,6 +74,22 @@ static struct feedback_ctx {
 	unsigned int nominal;
 } fb_ctx;
 
+static bool timer_ready;
+static bool timer_running;
+
+void feedback_enable(bool enable)
+{
+	if (!timer_ready || timer_running == enable) {
+		return;
+	}
+	if (enable) {
+		nrfx_timer_enable(&feedback_timer_instance);
+	} else {
+		nrfx_timer_disable(&feedback_timer_instance);
+	}
+	timer_running = enable;
+}
+
 struct feedback_ctx *feedback_init(void)
 {
 	int err;
@@ -121,8 +137,7 @@ struct feedback_ctx *feedback_init(void)
 
 	nrfx_gppi_conn_enable(i2s_framestart_gppi_handle);
 
-	/* Enable feedback timer */
-	nrfx_timer_enable(&feedback_timer_instance);
+	timer_ready = true;
 
 	return &fb_ctx;
 }

@@ -14,6 +14,11 @@ struct feedback_ctx *feedback_init(void)
 	return NULL;
 }
 
+void feedback_enable(bool enable)
+{
+	ARG_UNUSED(enable);
+}
+
 void feedback_process(struct feedback_ctx *ctx)
 {
 	ARG_UNUSED(ctx);

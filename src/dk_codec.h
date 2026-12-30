@@ -12,6 +12,8 @@ int dk_codec_init(void);
  * Notify codec when audio streaming starts.
  */
 void dk_stream_started(void);
+void dk_codec_paths(bool playback, bool capture);
+void dk_codec_shutdown(void);
 
 /* Nonblocking requests. Only the system workqueue accesses SPI at runtime. */
 void dk_mic_stream(bool active);

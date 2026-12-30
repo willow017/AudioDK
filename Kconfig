@@ -68,7 +68,7 @@ config DK_KEY_DOUBLE_CLICK_MS
 
 config DK_KEY_LONG_PRESS_MS
     int "Hold / resume and speaker mute threshold (ms)"
-    range 700 3000
+    range 700 2999
     default 1000
 
 config DK_KEY_REPEAT_DELAY_MS
@@ -85,5 +85,12 @@ config DK_CALL_CONFIRM_TIMEOUT_MS
     int "Wait for host call status (ms)"
     range 500 10000
     default 2000
+
+config DK_OFF_KEEP_USB
+    bool "Keep USB audio and HID enumerated in software off"
+    default n
+    help
+      With VBUS present keep USB configured, but stop local audio and
+      return silence. Otherwise disconnect and use charge-only standby.
 
 endmenu

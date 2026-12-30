@@ -20,6 +20,7 @@ include(
 
 target_sources(app PRIVATE
   src/main.c
+  src/power_manager.c
   src/adaptive_playback.c
   src/dk_codec.c
   src/dk_clock.c

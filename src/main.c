@@ -13,6 +13,7 @@
 #include "dk_codec.h"
 #include "dk_clock.h"
 #include "headset_hid.h"
+#include "power_manager.h"
 static atomic_t usb_busy, read_wait;
 #include "pcm.h"
 #include <zephyr/sys/atomic.h>
@@ -67,6 +68,7 @@ DK_POOL(usb_in_slab, 8);
 
 struct usb_i2s_ctx {
 	const struct device *i2s_dev;
+	bool paused;
 	bool headphones_enabled;
 	bool microphone_enabled;
 	bool i2s_started;
@@ -124,6 +126,17 @@ static void reset_audio(struct usb_i2s_ctx *ctx, bool write_failed)
 	clear_pending_mic(ctx);
 }
 
+static K_MUTEX_DEFINE(audio_lock);
+
+static void update_paths(struct usb_i2s_ctx *ctx)
+{
+	bool playback = !ctx->paused && ctx->headphones_enabled;
+	bool capture = !ctx->paused && ctx->microphone_enabled;
+
+	feedback_enable(playback || capture);
+	dk_codec_paths(playback, capture);
+}
+
 static void uac2_terminal_update_cb(const struct device *dev, uint8_t terminal,
 				    bool enabled, bool microframes,
 				    void *user_data)
@@ -131,6 +144,7 @@ static void uac2_terminal_update_cb(const struct device *dev, uint8_t terminal,
 	struct usb_i2s_ctx *ctx = user_data;
 
 	LOG_INF("terminal=%u enabled=%u", terminal, enabled);
+	k_mutex_lock(&audio_lock, K_FOREVER);
 	ctx->microframes = microframes;
 
 	if (terminal == HEADPHONES_OUT_TERMINAL_ID) {
@@ -149,6 +163,9 @@ static void uac2_terminal_update_cb(const struct device *dev, uint8_t terminal,
 	    (ctx->i2s_started || ctx->i2s_counter)) {
 		reset_audio(ctx, false);
 	}
+	update_paths(ctx);
+	headset_power_streams(ctx->headphones_enabled, ctx->microphone_enabled);
+	k_mutex_unlock(&audio_lock);
 }
 
 static int nominal_samples_per_sof(struct usb_i2s_ctx *ctx)
@@ -190,7 +207,8 @@ static void uac2_data_recv_cb(const struct device *dev, uint8_t terminal,
 	struct usb_i2s_ctx *ctx = user_data;
 
 	/* USB completions can bunch up. Only the SOF callback clocks I2S. */
-	if (ctx->headphones_enabled && size) {
+	k_mutex_lock(&audio_lock, K_FOREVER);
+	if (!ctx->paused && ctx->headphones_enabled && size) {
 		if (size > MAX_BLOCK_SIZE || size % BYTES_PER_SLOT) {
 			atomic_inc(&failures);
 		} else {
@@ -203,6 +221,7 @@ static void uac2_data_recv_cb(const struct device *dev, uint8_t terminal,
 			}
 		}
 	}
+	k_mutex_unlock(&audio_lock);
 	k_mem_slab_free(&i2s_tx_slab, buf);
 }
 
@@ -502,12 +521,26 @@ static void process_mic_data(const struct device *dev, struct usb_i2s_ctx *ctx,
 	}
 }
 
-static void uac2_sof(const struct device *dev, void *user_data)
+static void uac2_sof_locked(const struct device *dev, void *user_data)
 {
 	struct usb_i2s_ctx *ctx = user_data;
 	int frames = nominal_samples_per_sof(ctx);
 
 	if (!ctx->headphones_enabled && !ctx->microphone_enabled) {
+		return;
+	}
+	if (ctx->paused) {
+		/* Optional USB-retained off mode still owes the host IN packets. */
+		void *packet;
+		size_t len = frames * BYTES_PER_SAMPLE;
+
+		if (ctx->microphone_enabled &&
+		    !k_mem_slab_alloc(&usb_in_slab, &packet, K_NO_WAIT)) {
+			memset(packet, 0, len);
+			if (usbd_uac2_send(dev, MICROPHONE_IN_TERMINAL_ID, packet, len) < 0) {
+				k_mem_slab_free(&usb_in_slab, packet);
+			}
+		}
 		return;
 	}
 	if (ctx->i2s_started) {
@@ -545,6 +578,13 @@ static void uac2_sof(const struct device *dev, void *user_data)
 	}
 }
 
+static void uac2_sof(const struct device *dev, void *user_data)
+{
+	k_mutex_lock(&audio_lock, K_FOREVER);
+	uac2_sof_locked(dev, user_data);
+	k_mutex_unlock(&audio_lock);
+}
+
 static struct uac2_ops usb_audio_ops = {
 	.sof_cb = uac2_sof,
 	.terminal_update_cb = uac2_terminal_update_cb,
@@ -555,25 +595,44 @@ static struct uac2_ops usb_audio_ops = {
 
 static struct usb_i2s_ctx main_ctx;
 
+void headset_audio_pause(bool paused)
+{
+	struct usb_i2s_ctx *ctx = &main_ctx;
+
+	k_mutex_lock(&audio_lock, K_FOREVER);
+	if (ctx->paused != paused) {
+		ctx->paused = paused;
+		dk_mic_suspend(paused);
+		if (paused && (ctx->i2s_started || ctx->i2s_counter)) {
+			reset_audio(ctx, false);
+		}
+		update_paths(ctx);
+	}
+	k_mutex_unlock(&audio_lock);
+}
+
 static void usb_message(struct usbd_context *const ctx, const struct usbd_msg *const msg)
 {
 	ARG_UNUSED(ctx);
 	switch (msg->type) {
 	case USBD_MSG_VBUS_REMOVED:
 		headset_recording_changed(false);
+		headset_power_suspend(true);
 		break;
 	case USBD_MSG_SUSPEND:
-		dk_mic_suspend(true);
+		headset_power_suspend(true);
 		break;
 	case USBD_MSG_RESET:
 	case USBD_MSG_RESUME:
 		/* On reset UAC2 disable has already cleared the stream request. */
-		dk_mic_suspend(false);
+		headset_power_suspend(false);
 		break;
 	default:
 		break;
 	}
 }
+
+static void stats(void);
 
 int main(void)
 {
@@ -582,6 +641,10 @@ int main(void)
 	struct i2s_config config;
 	int ret;
 
+	ret = headset_power_boot();
+	if (ret) {
+		return ret;
+	}
 	main_ctx.i2s_dev = DEVICE_DT_GET(DT_NODELABEL(i2s_rxtx));
 
 	if (!device_is_ready(main_ctx.i2s_dev)) {
@@ -636,31 +699,34 @@ int main(void)
 		return ret;
 	}
 
-	unsigned int total = 0;
-	for (;;) {
-		k_sleep(K_SECONDS(1));
-		int out = atomic_set(&out_bytes, 0);
-		int in = atomic_set(&in_bytes, 0);
-		int err = atomic_set(&failures, 0);
-		int busy = atomic_set(&usb_busy, 0);
-		int wait = atomic_set(&read_wait, 0);
-		int under = atomic_set(&fifo_empty, 0);
-		int over = atomic_set(&fifo_full, 0);
+	headset_power_run(sample_usbd, stats);
+	return 0;
+}
 
-		total += err + busy + under + over;
-		if (out || under || over) {
-			LOG_INF("playback fifo=%d under=%d over=%d",
-				(int)atomic_get(&fifo_level), under, over);
-		}
-		if (out || in || err || busy || wait || under || over) {
-			LOG_INF("init=%d RXfree=%u wait=%d busy=%d total=%u",
-				dk_clock_calls(), (unsigned)k_mem_slab_num_free_get(&i2s_rx_slab),
-				wait, busy, total);
-			LOG_INF("OUT=%d IN=%d HP=%d MIC_L=%d MIC_R=%d err=%d",
-				out, in, (int)atomic_set(&hp_peak, 0),
-				(int)atomic_set(&mic_l, 0), (int)atomic_set(&mic_r, 0), err);
-			LOG_INF("MCKFREQ=0x%x RATIO=%u", (unsigned)NRF_I2S0->CONFIG.MCKFREQ,
-				(unsigned)NRF_I2S0->CONFIG.RATIO);
-		}
+static void stats(void)
+{
+	static unsigned int total;
+	int out = atomic_set(&out_bytes, 0);
+	int in = atomic_set(&in_bytes, 0);
+	int err = atomic_set(&failures, 0);
+	int busy = atomic_set(&usb_busy, 0);
+	int wait = atomic_set(&read_wait, 0);
+	int under = atomic_set(&fifo_empty, 0);
+	int over = atomic_set(&fifo_full, 0);
+
+	total += err + busy + under + over;
+	if (out || under || over) {
+		LOG_INF("playback fifo=%d under=%d over=%d",
+			(int)atomic_get(&fifo_level), under, over);
+	}
+	if (out || in || err || busy || wait || under || over) {
+		LOG_INF("init=%d RXfree=%u wait=%d busy=%d total=%u",
+			dk_clock_calls(), (unsigned)k_mem_slab_num_free_get(&i2s_rx_slab),
+			wait, busy, total);
+		LOG_INF("OUT=%d IN=%d HP=%d MIC_L=%d MIC_R=%d err=%d",
+			out, in, (int)atomic_set(&hp_peak, 0),
+			(int)atomic_set(&mic_l, 0), (int)atomic_set(&mic_r, 0), err);
+		LOG_INF("MCKFREQ=0x%x RATIO=%u", (unsigned)NRF_I2S0->CONFIG.MCKFREQ,
+			(unsigned)NRF_I2S0->CONFIG.RATIO);
 	}
 }

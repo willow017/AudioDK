@@ -130,7 +130,14 @@ void headset_key(struct headset *h, enum button key, bool down, int64_t now)
 		break;
 	case MEDIA_KEY:
 		if (down) {
-			h->deadline[key] = now + CONFIG_DK_KEY_LONG_PRESS_MS;
+			h->media_down_at = now;
+			h->deadline[key] = 0;
+		} else if (now - h->media_down_at >= CONFIG_DK_KEY_LONG_PRESS_MS) {
+			/* Wait for release to distinguish mute from the power gesture. */
+			h->media_clicks = 0;
+			if (now - h->media_down_at < HEADSET_POWER_HOLD_MS) {
+				headset_send(CONSUMER, SPEAKER_MUTE);
+			}
 		} else {
 			/* Delay single/double clicks until the next press window closes. */
 			if (++h->media_clicks == 3) {
@@ -169,10 +176,7 @@ void headset_tick(struct headset *h, int64_t now)
 			/* Consume the release after a long press. */
 			h->deadline[key] = 0;
 			h->pressed[key] = false;
-			if (key == MEDIA_KEY) {
-				h->media_clicks = 0;
-				headset_send(CONSUMER, SPEAKER_MUTE);
-			} else if (h->call == ACTIVE || h->call == HELD) {
+			if (h->call == ACTIVE || h->call == HELD) {
 				request(h, h->call == ACTIVE ? PAUSE_CALL : RESUME_CALL, now);
 			}
 		}

@@ -8,6 +8,7 @@
 #include <zephyr/usb/class/usbd_hid.h>
 
 #include "dk_codec.h"
+#include "power_manager.h"
 #include "headset_hid.h"
 #include "headset_hid_desc.h"
 
@@ -47,6 +48,9 @@ static atomic_t recording;
 static atomic_t idle_ms[PHONE + 1];
 static atomic_val_t control_session;
 
+static void show_status(const struct headset *h, int64_t now);
+static K_MUTEX_DEFINE(led_lock);
+
 static void post(struct event e)
 {
 	e.time = k_uptime_get();
@@ -54,6 +58,17 @@ static void post(struct event e)
 	if (k_msgq_put(&events, &e, K_NO_WAIT)) {
 		atomic_set(&overflow, 1);
 	}
+}
+
+void headset_hid_refresh(void)
+{
+	/* GPIO output levels are retained in System OFF. Do not depend on the
+	 * lower-priority control thread getting another timeslice before sleep.
+	 */
+	if (headset_power_off()) {
+		show_status(NULL, 0);
+	}
+	post((struct event){.type = LINK});
 }
 
 void headset_recording_changed(bool active)
@@ -69,7 +84,13 @@ static void on_input(struct input_event *evt, void *user_data)
 {
 	struct event e = {.type = KEY_EDGE, .value = evt->value != 0};
 
-	if (evt->type != INPUT_EV_KEY || !(atomic_get(&session) & 1)) {
+	if (evt->type != INPUT_EV_KEY) {
+		return;
+	}
+	if (evt->code == INPUT_KEY_3) {
+		headset_power_key(e.value);
+	}
+	if (headset_power_off() || !(atomic_get(&session) & 1)) {
 		return;
 	}
 	switch (evt->code) {
@@ -173,6 +194,9 @@ bool headset_send(enum report_id id, uint16_t value)
 {
 	struct message msg = {control_session, value, id};
 
+	if (headset_power_off()) {
+		return false;
+	}
 	if (k_msgq_put(&reports, &msg, K_NO_WAIT)) {
 		LOG_WRN("HID report queue full");
 		return false;
@@ -209,7 +233,7 @@ static void tx_thread(void *a, void *b, void *c)
 
 	for (;;) {
 		if (k_msgq_get(&reports, &msg, wait) == 0 && msg.id &&
-		    msg.session == atomic_get(&session)) {
+		    msg.session == atomic_get(&session) && !headset_power_off()) {
 			uint16_t release = headset_release(msg.id, msg.value);
 
 			if (msg.id == PHONE) {
@@ -252,7 +276,9 @@ static void show_status(const struct headset *h, int64_t now)
 	static int previous = -1;
 	int color = 0;
 
-	if (control_session & 1) {
+	k_mutex_lock(&led_lock, K_FOREVER);
+	if (h && (control_session & 1) && !headset_power_off() &&
+	    !headset_power_suspended()) {
 		if (headset_muted(h)) {
 			color = 1;
 		} else if (h->pending) {
@@ -271,6 +297,7 @@ static void show_status(const struct headset *h, int64_t now)
 		}
 		previous = color;
 	}
+	k_mutex_unlock(&led_lock);
 }
 
 static void control_thread(void *a, void *b, void *c)
@@ -285,6 +312,14 @@ static void control_thread(void *a, void *b, void *c)
 		atomic_val_t current = atomic_get(&session);
 		int64_t now = k_uptime_get();
 
+		if (headset_power_off()) {
+			control_session = -1;
+			h = (struct headset){.local_mute = h.local_mute};
+			atomic_clear(&phone);
+			show_status(&h, now);
+			wait = K_FOREVER;
+			continue;
+		}
 		if (atomic_clear(&overflow)) {
 			k_msgq_purge(&events);
 			received = false;
