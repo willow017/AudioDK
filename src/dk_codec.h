@@ -13,6 +13,13 @@ int dk_codec_init(void);
  */
 void dk_stream_started(void);
 
+/* Nonblocking requests. Only the system workqueue accesses SPI at runtime. */
+void dk_mic_stream(bool active);
+void dk_mic_mute(bool muted);
+void dk_mic_suspend(bool suspended);
+bool dk_mic_accept_block(void);
+bool dk_mic_ready(void);
+
 /*
  * Update headphone output volume and mute state.
  *

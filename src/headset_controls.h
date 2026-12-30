@@ -27,7 +27,7 @@ struct headset {
 	enum call_state call;
 	enum call_request pending;
 	int64_t confirm_at;
-	bool local_mute, host_mute, call_waiting;
+	bool recording, local_mute, host_mute, call_waiting;
 	bool pressed[BUTTON_COUNT];
 	int64_t deadline[BUTTON_COUNT];
 	int64_t second_click_until;
@@ -44,6 +44,7 @@ static inline bool headset_muted(const struct headset *h)
 /* Invoked only by the control thread. Consumer events include a release. */
 bool headset_send(enum report_id id, uint16_t value);
 uint16_t headset_phone_bits(const struct headset *h);
+void headset_recording(struct headset *h, bool active);
 void headset_host_status(struct headset *h, uint16_t leds);
 void headset_key(struct headset *h, enum button key, bool down, int64_t now);
 void headset_tick(struct headset *h, int64_t now);

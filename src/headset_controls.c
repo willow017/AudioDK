@@ -8,6 +8,16 @@ static void cancel_click(struct headset *h)
 	h->second_click = false;
 }
 
+void headset_recording(struct headset *h, bool active)
+{
+	h->recording = active;
+	if (!active) {
+		/* End local mute with the recording. Only the host owns LED_MUTE. */
+		h->local_mute = false;
+		h->pressed[MIC_KEY] = false;
+	}
+}
+
 void headset_host_status(struct headset *h, uint16_t leds)
 {
 	enum call_state next = IDLE;
@@ -91,7 +101,7 @@ static void handle_call_key(struct headset *h, bool down, int64_t now)
 
 void headset_key(struct headset *h, enum button key, bool down, int64_t now)
 {
-	if (h->pressed[key] == down) {
+	if ((key == MIC_KEY && !h->recording) || h->pressed[key] == down) {
 		return;
 	}
 	h->pressed[key] = down;

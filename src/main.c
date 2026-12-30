@@ -26,6 +26,10 @@ static void record_peak(atomic_t *peak, int value)
 }
 static void capture(void *block, size_t bytes)
 {
+    if (!dk_mic_accept_block()) {
+        memset(block, 0, bytes);
+        return;
+    }
     int peaks[2] = {0};
     audio_capture_process(block, bytes/4, IS_ENABLED(CONFIG_DK_MIC_RIGHT), peaks);
     record_peak(&mic_l, peaks[0]);
@@ -94,6 +98,15 @@ struct usb_i2s_ctx {
 	uint32_t minus_ones;
 };
 
+static void clear_pending_mic(struct usb_i2s_ctx *ctx)
+{
+	if (ctx->pending_mic_buf) {
+		k_mem_slab_free(&i2s_rx_slab, ctx->pending_mic_buf);
+		ctx->pending_mic_buf = NULL;
+		ctx->pending_mic_samples = 0;
+	}
+}
+
 static void reset_audio(struct usb_i2s_ctx *ctx, bool write_failed)
 {
 	/* On underrun nrfx may already have stopped and uninitialized I2S.
@@ -108,11 +121,7 @@ static void reset_audio(struct usb_i2s_ctx *ctx, bool write_failed)
 	ctx->i2s_counter = 0;
 	ctx->plus_ones = ctx->minus_ones = 0;
 	playback_reset(&ctx->playback);
-	if (ctx->pending_mic_buf) {
-		k_mem_slab_free(&i2s_rx_slab, ctx->pending_mic_buf);
-		ctx->pending_mic_buf = NULL;
-		ctx->pending_mic_samples = 0;
-	}
+	clear_pending_mic(ctx);
 }
 
 static void uac2_terminal_update_cb(const struct device *dev, uint8_t terminal,
@@ -129,6 +138,10 @@ static void uac2_terminal_update_cb(const struct device *dev, uint8_t terminal,
 		playback_reset(&ctx->playback);
 	} else if (terminal == MICROPHONE_IN_TERMINAL_ID) {
 		ctx->microphone_enabled = enabled;
+		headset_recording_changed(enabled);
+		if (!enabled) {
+			clear_pending_mic(ctx);
+		}
 	}
 
 	/* Also discard queued startup blocks if stopped before I2S START. */
@@ -275,6 +288,16 @@ static void process_mic_data(const struct device *dev, struct usb_i2s_ctx *ctx,
 	void *rx_block;
 	int ret;
 	int mic_samples, rx_samples, leftover_samples;
+
+	/* Full-duplex I2S still produces one RX block per TX block during
+	 * playback. Drain it without processing samples or building USB packets.
+	 */
+	if (!ctx->microphone_enabled) {
+		if (i2s_read(ctx->i2s_dev, &rx_block, &num_bytes) == 0) {
+			k_mem_slab_free(&i2s_rx_slab, rx_block);
+		}
+		return;
+	}
 
 	if (ctx->pending_mic_samples >= samples_to_send) {
 		/* No need to fetch new I2S samples, this happens shortly after
@@ -459,17 +482,13 @@ static void process_mic_data(const struct device *dev, struct usb_i2s_ctx *ctx,
 	/* Never let the USB host retain an I2S DMA block. */
 	void *packet;
 	size_t bytes_out = samples_to_send * BYTES_PER_SAMPLE;
-	if (!ctx->microphone_enabled) {
-		k_mem_slab_free(&i2s_rx_slab, mic_buf);
-		return;
-	}
 	if (k_mem_slab_alloc(&usb_in_slab, &packet, K_NO_WAIT)) {
 		atomic_inc(&usb_busy);
 		k_mem_slab_free(&i2s_rx_slab, mic_buf);
 		return;
 	}
 	/* Preserve the asynchronous IN packet cadence while muted. */
-	if (headset_mic_muted()) {
+	if (!dk_mic_ready()) {
 		memset(packet, 0, bytes_out);
 	} else {
 		memcpy(packet, mic_buf, bytes_out);
@@ -536,6 +555,26 @@ static struct uac2_ops usb_audio_ops = {
 
 static struct usb_i2s_ctx main_ctx;
 
+static void usb_message(struct usbd_context *const ctx, const struct usbd_msg *const msg)
+{
+	ARG_UNUSED(ctx);
+	switch (msg->type) {
+	case USBD_MSG_VBUS_REMOVED:
+		headset_recording_changed(false);
+		break;
+	case USBD_MSG_SUSPEND:
+		dk_mic_suspend(true);
+		break;
+	case USBD_MSG_RESET:
+	case USBD_MSG_RESUME:
+		/* On reset UAC2 disable has already cleared the stream request. */
+		dk_mic_suspend(false);
+		break;
+	default:
+		break;
+	}
+}
+
 int main(void)
 {
 	const struct device *dev = DEVICE_DT_GET(DT_NODELABEL(uac2_headset));
@@ -587,7 +626,7 @@ int main(void)
 		return ret;
 	}
 
-	sample_usbd = sample_usbd_init_device(NULL);
+	sample_usbd = sample_usbd_init_device(usb_message);
 	if (sample_usbd == NULL) {
 		return -ENODEV;
 	}

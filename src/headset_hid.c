@@ -7,6 +7,7 @@
 #include <zephyr/usb/usbd.h>
 #include <zephyr/usb/class/usbd_hid.h>
 
+#include "dk_codec.h"
 #include "headset_hid.h"
 #include "headset_hid_desc.h"
 
@@ -19,10 +20,11 @@ static const struct gpio_dt_spec rgb[] = {
 	GPIO_DT_SPEC_GET(DT_NODELABEL(rgb2_blue), gpios),
 };
 
-enum event_type { LINK, KEY_EDGE, STATUS };
+enum event_type { LINK, KEY_EDGE, STATUS, RECORDING };
 struct event {
 	int64_t time;
 	atomic_val_t session;
+	atomic_val_t recording;
 	enum event_type type;
 	uint16_t value;
 	enum button key;
@@ -39,14 +41,11 @@ K_MSGQ_DEFINE(reports, sizeof(struct message), 16, 4);
 UDC_STATIC_BUF_DEFINE(wire, 3);
 
 /* Odd sessions are configured. Invalidate queued events across USB resets. */
-static atomic_t session, mic_muted, host_leds, phone, overflow;
+static atomic_t session, host_leds, phone, overflow;
+/* Odd while UAC2 recording is open. Distinguish rapid stop/start cycles. */
+static atomic_t recording;
 static atomic_t idle_ms[PHONE + 1];
 static atomic_val_t control_session;
-
-bool headset_mic_muted(void)
-{
-	return atomic_get(&mic_muted) != 0;
-}
 
 static void post(struct event e)
 {
@@ -54,6 +53,15 @@ static void post(struct event e)
 	e.session = atomic_get(&session);
 	if (k_msgq_put(&events, &e, K_NO_WAIT)) {
 		atomic_set(&overflow, 1);
+	}
+}
+
+void headset_recording_changed(bool active)
+{
+	dk_mic_stream(active);
+	if (active != (bool)(atomic_get(&recording) & 1)) {
+		atomic_inc(&recording);
+		post((struct event){.type = RECORDING});
 	}
 }
 
@@ -68,7 +76,13 @@ static void on_input(struct input_event *evt, void *user_data)
 	case INPUT_KEY_VOLUMEDOWN: e.key = DOWN_KEY; break;
 	case INPUT_KEY_VOLUMEUP: e.key = UP_KEY; break;
 	case INPUT_KEY_3: e.key = MEDIA_KEY; break;
-	case INPUT_KEY_4: e.key = MIC_KEY; break;
+	case INPUT_KEY_4:
+		e.recording = atomic_get(&recording);
+		if (!(e.recording & 1)) {
+			return;
+		}
+		e.key = MIC_KEY;
+		break;
 	case INPUT_KEY_5: e.key = CALL_KEY; break;
 	default: return;
 	}
@@ -262,6 +276,7 @@ static void show_status(const struct headset *h, int64_t now)
 static void control_thread(void *a, void *b, void *c)
 {
 	struct headset h = {0};
+	atomic_val_t last_recording = 0;
 	struct event e;
 	k_timeout_t wait = K_FOREVER;
 
@@ -282,17 +297,27 @@ static void control_thread(void *a, void *b, void *c)
 			h = (struct headset){.local_mute = h.local_mute};
 			headset_host_status(&h, atomic_get(&host_leds));
 		}
+		/* Reconcile even if the queue overflowed or a stop/start was coalesced. */
+		atomic_val_t generation = atomic_get(&recording);
+
+		if (generation != last_recording) {
+			headset_recording(&h, false);
+			last_recording = generation;
+		}
+		headset_recording(&h, generation & 1);
 		if (received && e.session == current && e.type == STATUS) {
 			headset_host_status(&h, e.value);
 			headset_tick(&h, e.time);
 			LOG_INF("Host LEDs 0x%02x", e.value);
 		} else if (received && e.session == current && e.type == KEY_EDGE) {
 			headset_tick(&h, e.time);
-			headset_key(&h, e.key, e.value, e.time);
+			if (e.key != MIC_KEY || e.recording == generation) {
+				headset_key(&h, e.key, e.value, e.time);
+			}
 		} else {
 			headset_tick(&h, now);
 		}
-		atomic_set(&mic_muted, headset_muted(&h));
+		dk_mic_mute(headset_muted(&h));
 		atomic_set(&phone, headset_phone_bits(&h));
 		show_status(&h, now);
 		bool timed = h.pending || h.second_click_until ||

@@ -3,4 +3,4 @@
 #include <stdbool.h>
 
 int headset_hid_init(void);
-bool headset_mic_muted(void);
+void headset_recording_changed(bool active);

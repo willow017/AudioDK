@@ -88,6 +88,133 @@ int dk_codec_output_set(uint8_t volume, bool mute)
     return write_one(CS47L63_OUT1L_VOLUME_1, value);
 }
 
+/* Reverse the Nordic PDM setup without touching ASP clocks or headphone
+ * routing. Only the microphone uses MICB1B and LDO2 in this configuration.
+ * Try all power-down writes even if an earlier SPI transaction fails.
+ */
+static int mic_power_down(void)
+{
+    static const uint32_t off[][2] = {
+        { CS47L63_ASP1TX1_INPUT1, 0 },
+        { CS47L63_ASP1TX2_INPUT1, 0 },
+        { CS47L63_INPUT_CONTROL, 0 },
+        { CS47L63_MICBIAS_CTRL5, 0x0272 & ~CS47L63_MICB1B_EN },
+        { CS47L63_LDO2_CTRL1, 0x0005 & ~CS47L63_LDO2_EN },
+    };
+    int error = 0;
+
+    for (size_t i = 0; i < ARRAY_SIZE(off); ++i) {
+        int rc = write_one(off[i][0], off[i][1]);
+
+        if (rc) {
+            error = rc;
+        }
+    }
+    return error;
+}
+
+static struct k_spinlock mic_lock;
+static struct {
+    bool stream;
+    bool muted;
+    bool suspended;
+    bool powered;
+    unsigned discard;
+} mic;
+
+static bool mic_requested(void)
+{
+    return mic.stream && !mic.muted && !mic.suspended;
+}
+
+static void mic_update(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(mic_work, mic_update);
+
+static void mic_request(bool *field, bool value)
+{
+    k_spinlock_key_t key = k_spin_lock(&mic_lock);
+    bool before = mic_requested();
+
+    *field = value;
+    bool changed = before != mic_requested();
+
+    if (changed) {
+        mic.powered = false;
+    }
+    k_spin_unlock(&mic_lock, key);
+    if (changed) {
+        k_work_reschedule(&mic_work, K_NO_WAIT);
+    }
+}
+
+void dk_mic_stream(bool active)
+{
+    mic_request(&mic.stream, active);
+}
+
+void dk_mic_mute(bool muted)
+{
+    mic_request(&mic.muted, muted);
+}
+
+void dk_mic_suspend(bool suspended)
+{
+    mic_request(&mic.suspended, suspended);
+}
+
+static void mic_update(struct k_work *work)
+{
+    ARG_UNUSED(work);
+    k_spinlock_key_t key = k_spin_lock(&mic_lock);
+    bool enable = mic_requested();
+
+    k_spin_unlock(&mic_lock, key);
+    int rc = enable ? apply(pdm_mic_enable_configure,
+                            ARRAY_SIZE(pdm_mic_enable_configure)) : mic_power_down();
+
+    if (rc && enable) {
+        mic_power_down();
+    }
+
+    key = k_spin_lock(&mic_lock);
+    bool changed = enable != mic_requested();
+
+    mic.powered = enable && !rc && !changed;
+    /* Drain queued RX and in-flight DMA blocks before exposing samples. */
+    mic.discard = CONFIG_I2S_NRFX_RX_BLOCK_COUNT + 2;
+    k_spin_unlock(&mic_lock, key);
+
+    if (changed) {
+        k_work_reschedule(&mic_work, K_NO_WAIT);
+    } else if (rc) {
+        /* Do not delay a newer request already queued by the USB/HID thread. */
+        k_work_schedule(&mic_work, K_MSEC(100));
+    } else {
+        LOG_INF("PDM mic %s", enable ? "on" : "off");
+    }
+}
+
+bool dk_mic_accept_block(void)
+{
+    k_spinlock_key_t key = k_spin_lock(&mic_lock);
+    bool accept = mic.powered && !mic.discard;
+
+    if (mic.powered && mic.discard) {
+        --mic.discard;
+    }
+    k_spin_unlock(&mic_lock, key);
+    return accept;
+}
+
+bool dk_mic_ready(void)
+{
+    k_spinlock_key_t key = k_spin_lock(&mic_lock);
+    bool ready = mic.powered && !mic.discard;
+
+    k_spin_unlock(&mic_lock, key);
+    return ready;
+}
+
 /*
  * Initialize audio codec.
  */
@@ -125,11 +252,14 @@ int dk_codec_init(void)
         return rc;
     }
 
-    LOAD(pdm_mic_enable_configure);
+    rc = mic_power_down();
+    if (rc) {
+        return rc;
+    }
 
     LOAD(FLL_toggle);
 
-    LOG_INF("ASP1 + HP + PDM configured, volume=%d",
+    LOG_INF("ASP1 + HP configured, PDM off, volume=%d",
             CONFIG_DK_VOLUME);
 
     return 0;
