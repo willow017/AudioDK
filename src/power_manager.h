@@ -12,7 +12,7 @@ void headset_power_key(bool down);
 void headset_power_streams(bool playback, bool capture);
 void headset_power_suspend(bool suspended);
 int headset_power_boot(void);
-void headset_power_run(struct usbd_context *usb, void (*stats)(void));
+void headset_power_run(struct usbd_context *usb, void (*log_stats)(void));
 
 /* Audio owner synchronizes these transitions with UAC2 callbacks. */
 void headset_audio_pause(bool paused);

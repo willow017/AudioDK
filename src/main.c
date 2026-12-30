@@ -22,10 +22,12 @@ static atomic_t fifo_empty, fifo_full, fifo_level;
 static atomic_t out_bytes, in_bytes, hp_peak, mic_l, mic_r, failures;
 static void record_peak(atomic_t *peak, int value)
 {
-    atomic_val_t old = atomic_get(peak);
-    while (value > old && !atomic_cas(peak, old, value)) old = atomic_get(peak);
+    atomic_val_t previous_peak = atomic_get(peak);
+    while (value > previous_peak && !atomic_cas(peak, previous_peak, value)) {
+        previous_peak = atomic_get(peak);
+    }
 }
-static void capture(void *block, size_t bytes)
+static void process_capture_block(void *block, size_t bytes)
 {
     if (!dk_mic_accept_block()) {
         memset(block, 0, bytes);
@@ -61,7 +63,9 @@ LOG_MODULE_REGISTER(uac2_sample, LOG_LEVEL_INF);
 #define MAX_BLOCK_SIZE      ((MAX_SAMPLES_PER_SOF + 1) * BYTES_PER_SLOT)
 
 /* DMA and host transfers have independent lifetimes. */
-#define DK_POOL(name, n) K_MEM_SLAB_DEFINE_STATIC(name, ROUND_UP(MAX_BLOCK_SIZE, UDC_BUF_GRANULARITY), n, UDC_BUF_ALIGN)
+#define DK_POOL(name, block_count) \
+	K_MEM_SLAB_DEFINE_STATIC(name, ROUND_UP(MAX_BLOCK_SIZE, UDC_BUF_GRANULARITY), \
+				 block_count, UDC_BUF_ALIGN)
 DK_POOL(i2s_tx_slab, 14);
 DK_POOL(i2s_rx_slab, 18);
 DK_POOL(usb_in_slab, 8);
@@ -128,7 +132,7 @@ static void reset_audio(struct usb_i2s_ctx *ctx, bool write_failed)
 
 static K_MUTEX_DEFINE(audio_lock);
 
-static void update_paths(struct usb_i2s_ctx *ctx)
+static void update_audio_paths(struct usb_i2s_ctx *ctx)
 {
 	bool playback = !ctx->paused && ctx->headphones_enabled;
 	bool capture = !ctx->paused && ctx->microphone_enabled;
@@ -163,7 +167,7 @@ static void uac2_terminal_update_cb(const struct device *dev, uint8_t terminal,
 	    (ctx->i2s_started || ctx->i2s_counter)) {
 		reset_audio(ctx, false);
 	}
-	update_paths(ctx);
+	update_audio_paths(ctx);
 	headset_power_streams(ctx->headphones_enabled, ctx->microphone_enabled);
 	k_mutex_unlock(&audio_lock);
 }
@@ -334,7 +338,7 @@ static void process_mic_data(const struct device *dev, struct usb_i2s_ctx *ctx,
 		}
 
 		/* I2S operates on 2 channels (stereo) */
-		capture(rx_block, num_bytes);
+		process_capture_block(rx_block, num_bytes);
 		rx_samples = num_bytes / (BYTES_PER_SAMPLE * 2);
 	}
 
@@ -390,7 +394,7 @@ static void process_mic_data(const struct device *dev, struct usb_i2s_ctx *ctx,
 		}
 
 		src = rx_block;
-		capture(rx_block, num_bytes);
+		process_capture_block(rx_block, num_bytes);
 		rx_samples = num_bytes / (BYTES_PER_SAMPLE * 2);
 	}
 
@@ -606,7 +610,7 @@ void headset_audio_pause(bool paused)
 		if (paused && (ctx->i2s_started || ctx->i2s_counter)) {
 			reset_audio(ctx, false);
 		}
-		update_paths(ctx);
+		update_audio_paths(ctx);
 	}
 	k_mutex_unlock(&audio_lock);
 }
@@ -632,7 +636,7 @@ static void usb_message(struct usbd_context *const ctx, const struct usbd_msg *c
 	}
 }
 
-static void stats(void);
+static void log_audio_stats(void);
 
 int main(void)
 {
@@ -699,11 +703,11 @@ int main(void)
 		return ret;
 	}
 
-	headset_power_run(sample_usbd, stats);
+	headset_power_run(sample_usbd, log_audio_stats);
 	return 0;
 }
 
-static void stats(void)
+static void log_audio_stats(void)
 {
 	static unsigned int total;
 	int out = atomic_set(&out_bytes, 0);

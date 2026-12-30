@@ -112,7 +112,7 @@
 #define EMPTY_ON_ZERO(value) COND_CODE_0(value, (), (value))
 
 /* Automatically assign Entity IDs based on entities order in devicetree */
-#define ENTITY_ID(e) UTIL_INC(DT_NODE_CHILD_IDX(e))
+#define ENTITY_ID(entity_node) UTIL_INC(DT_NODE_CHILD_IDX(entity_node))
 
 /* Name of uint8_t array holding descriptor data */
 #define DESCRIPTOR_NAME(prefix, node) uac2_## prefix ## _ ## node
@@ -276,8 +276,8 @@
 #define FEATURE_UNIT_NUM_CHANNELS(entity)					\
 	NUM_SPATIAL_LOCATIONS(DT_PHANDLE_BY_IDX(entity, data_source, 0))
 
-#define FEATURE_UNIT_CONTROLS_BY_IDX(i, entity)					\
-	U32_LE(FEATURE_UNIT_CHANNEL_CONTROLS(entity, i))
+#define FEATURE_UNIT_CONTROLS_BY_IDX(channel_index, entity)                                     \
+	U32_LE(FEATURE_UNIT_CHANNEL_CONTROLS(entity, channel_index))
 
 #define FEATURE_UNIT_CONTROLS_ARRAYS(entity)					\
 	LISTIFY(UTIL_INC(FEATURE_UNIT_NUM_CHANNELS(entity)),			\

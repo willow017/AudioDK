@@ -41,9 +41,9 @@ BUILD_ASSERT(AS_INTERFACE_NUM_ENDPOINTS(DT_NODELABEL(as_iso_out)) == 1,
 		+ AS_IS_USB_ISO_IN(node) /* ISO IN double buffering */		\
 		+ AS_IS_USB_ISO_OUT(node) /* ISO OUT double buffering */	\
 		+ 2 * AS_HAS_EXPLICIT_FEEDBACK_ENDPOINT(node)))
-#define COUNT_UAC2_EP_BUFFERS(i)						\
-	+ DT_PROP(DT_DRV_INST(i), interrupt_endpoint)				\
-	DT_INST_FOREACH_CHILD(i, COUNT_UAC2_AS_ENDPOINT_BUFFERS)
+#define COUNT_UAC2_EP_BUFFERS(instance_index)                                                   \
+	+ DT_PROP(DT_DRV_INST(instance_index), interrupt_endpoint)                              \
+	DT_INST_FOREACH_CHILD(instance_index, COUNT_UAC2_AS_ENDPOINT_BUFFERS)
 #define UAC2_NUM_EP_BUFFERS DT_INST_FOREACH_STATUS_OKAY(COUNT_UAC2_EP_BUFFERS)
 
 /* Net buf is used mostly with external data. The main reason behind external
@@ -207,24 +207,24 @@ static int ep_to_as_interface(const struct device *dev, uint8_t ep, bool *fb)
 	const struct uac2_cfg *cfg = dev->config;
 	const struct usb_ep_descriptor *desc;
 
-	for (int i = 0; i < cfg->num_ifaces; i++) {
-		if (!cfg->ep_indexes[i]) {
+	for (int interface_index = 0; interface_index < cfg->num_ifaces; interface_index++) {
+		if (!cfg->ep_indexes[interface_index]) {
 			/* If there is no data endpoint there cannot be feedback
 			 * endpoint. Simply skip external interfaces.
 			 */
 			continue;
 		}
 
-		desc = get_as_data_ep(cfg->c_data, i);
+		desc = get_as_data_ep(cfg->c_data, interface_index);
 		if (desc && (ep == desc->bEndpointAddress)) {
 			*fb = false;
-			return i;
+			return interface_index;
 		}
 
-		desc = get_as_feedback_ep(cfg->c_data, i);
+		desc = get_as_feedback_ep(cfg->c_data, interface_index);
 		if (desc && (ep == desc->bEndpointAddress)) {
 			*fb = true;
-			return i;
+			return interface_index;
 		}
 	}
 
@@ -254,10 +254,10 @@ void usbd_uac2_set_ops(const struct device *dev,
 	__ASSERT(ops->sof_cb, "SOF callback is mandatory");
 	__ASSERT(ops->terminal_update_cb, "terminal_update_cb is mandatory");
 
-	for (uint8_t i = 0U; i < cfg->num_ifaces; i++) {
-		const uint16_t ep_idx = cfg->ep_indexes[i];
+	for (uint8_t interface_index = 0U; interface_index < cfg->num_ifaces; interface_index++) {
+		const uint16_t ep_idx = cfg->ep_indexes[interface_index];
 
-		if (cfg->fb_indexes[i] != 0U) {
+		if (cfg->fb_indexes[interface_index] != 0U) {
 			__ASSERT(ops->feedback_cb, "feedback_cb is mandatory");
 		}
 
@@ -569,37 +569,37 @@ void uac2_update(struct usbd_class_data *const c_data,
 static uint32_t find_closest(const uint32_t input, const uint32_t *values,
 			     const size_t values_count)
 {
-	size_t i;
+	size_t value_index;
 
 	__ASSERT_NO_MSG(values_count);
 
-	for (i = 0; i < values_count; i++) {
-		if (input == values[i]) {
+	for (value_index = 0; value_index < values_count; value_index++) {
+		if (input == values[value_index]) {
 			/* Exact match */
 			return input;
-		} else if (input < values[i]) {
+		} else if (input < values[value_index]) {
 			break;
 		}
 	}
 
-	if (i == values_count) {
+	if (value_index == values_count) {
 		/* All values are smaller than input, return largest value */
-		return values[i - 1];
+		return values[value_index - 1];
 	}
 
-	if (i == 0) {
+	if (value_index == 0) {
 		/* All values are larger than input, return smallest value */
-		return values[i];
+		return values[value_index];
 	}
 
-	/* At this point values[i] is larger than input and values[i - 1] is
+	/* At this point values[value_index] is larger than input and values[value_index - 1] is
 	 * smaller than input, find and return the one that is closer, favoring
 	 * bigger value if input is exactly in the middle between the two.
 	 */
-	if ((values[i] - input) > (input - values[i - 1])) {
-		return values[i - 1];
+	if ((values[value_index] - input) > (input - values[value_index - 1])) {
+		return values[value_index - 1];
 	} else {
-		return values[i];
+		return values[value_index];
 	}
 }
 
@@ -607,65 +607,65 @@ static uint32_t find_closest(const uint32_t input, const uint32_t *values,
 static void layout3_cur_response(struct net_buf *const buf, uint16_t length,
 				 const uint32_t value)
 {
-	uint8_t tmp[4];
+	uint8_t encoded_value[4];
 
 	/* dCUR */
-	sys_put_le32(value, tmp);
-	net_buf_add_mem(buf, tmp, MIN(length, 4));
+	sys_put_le32(value, encoded_value);
+	net_buf_add_mem(buf, encoded_value, MIN(length, 4));
 }
 
 static int layout3_cur_request(const struct net_buf *const buf, uint32_t *out)
 {
-	uint8_t tmp[4];
+	uint8_t encoded_value[4];
 
 	if (buf->len != 4) {
 		return -EINVAL;
 	}
 
-	memcpy(tmp, buf->data, sizeof(tmp));
-	*out = sys_get_le32(tmp);
+	memcpy(encoded_value, buf->data, sizeof(encoded_value));
+	*out = sys_get_le32(encoded_value);
 	return 0;
 }
 
 /* Table 5-7: 4-byte Control RANGE Parameter Block */
 static void layout3_range_response(struct net_buf *const buf, uint16_t length,
-				   const uint32_t *min, const uint32_t *max,
-				   const uint32_t *res, int n)
+				   const uint32_t *minimums, const uint32_t *maximums,
+				   const uint32_t *resolutions, int range_count)
 {
 	uint16_t to_add;
-	uint8_t tmp[4];
-	int i;
-	int item;
+	uint8_t encoded_value[4];
+	int range_index;
+	int field_index;
 
 	/* wNumSubRanges */
-	sys_put_le16(n, tmp);
+	sys_put_le16(range_count, encoded_value);
 	to_add = MIN(length, 2);
-	net_buf_add_mem(buf, tmp, to_add);
+	net_buf_add_mem(buf, encoded_value, to_add);
 	length -= to_add;
 
 	/* Keep adding dMIN, dMAX, dRES as long as we have entries to add and
 	 * we didn't reach wLength response limit.
 	 */
-	i = item = 0;
-	while ((length > 0) && (i < n)) {
+	range_index = field_index = 0;
+	while ((length > 0) && (range_index < range_count)) {
 		to_add = MIN(length, 4);
-		if (item == 0) {
-			sys_put_le32(min[i], tmp);
-		} else if (item == 1) {
-			sys_put_le32(max[i], tmp);
-		} else if (item == 2) {
-			if (res) {
-				sys_put_le32(res[i], tmp);
+		if (field_index == 0) {
+			sys_put_le32(minimums[range_index], encoded_value);
+		} else if (field_index == 1) {
+			sys_put_le32(maximums[range_index], encoded_value);
+		} else if (field_index == 2) {
+			if (resolutions) {
+				sys_put_le32(resolutions[range_index], encoded_value);
 			} else {
-				memset(tmp, 0, 4);
+				memset(encoded_value, 0, 4);
 			}
 		}
-		net_buf_add_mem(buf, tmp, to_add);
+		net_buf_add_mem(buf, encoded_value, to_add);
 		length -= to_add;
 
-		if (++item == 3) {
-			item = 0;
-			i++;
+		if (++field_index == 3) {
+			field_index = 0;
+			range_index++;
 		}
 	}
 }
@@ -1354,28 +1354,28 @@ struct usbd_class_api uac2_api = {
 		ENTITY_ID(DT_PROP(node, linked_terminal)),			\
 	))
 
-#define FREQUENCY_TABLE_NAME(node, i)						\
-	UTIL_CAT(frequencies_##i##_, ENTITY_ID(node))
-#define DEFINE_CLOCK_SOURCES(node, i)						\
-	IF_ENABLED(DT_NODE_HAS_COMPAT(node, zephyr_uac2_clock_source), (	\
-		static const uint32_t FREQUENCY_TABLE_NAME(node, i)[] =		\
-				DT_PROP(node, sampling_frequencies);		\
+#define FREQUENCY_TABLE_NAME(node, instance_index)                                              \
+	UTIL_CAT(frequencies_##instance_index##_, ENTITY_ID(node))
+#define DEFINE_CLOCK_SOURCES(node, instance_index)                                              \
+	IF_ENABLED(DT_NODE_HAS_COMPAT(node, zephyr_uac2_clock_source), (                        \
+		static const uint32_t FREQUENCY_TABLE_NAME(node, instance_index)[] =            \
+				DT_PROP(node, sampling_frequencies);                            \
 	))
 
-#define DEFINE_LOOKUP_TABLES(i)							\
-	static const entity_type_t entity_types_##i[] = {			\
-		DT_INST_FOREACH_CHILD_STATUS_OKAY(i, DEFINE_ENTITY_TYPES)	\
-	};									\
-	static const uint16_t ep_indexes_##i[] = {				\
-		DT_INST_FOREACH_CHILD_STATUS_OKAY(i, DEFINE_AS_EP_INDEXES)	\
-	};									\
-	static const uint16_t fb_indexes_##i[] = {				\
-		DT_INST_FOREACH_CHILD_STATUS_OKAY(i, DEFINE_AS_FB_INDEXES)	\
-	};									\
-	static const uint8_t as_terminals_##i[] = {				\
-		DT_INST_FOREACH_CHILD_STATUS_OKAY(i, DEFINE_AS_TERMINALS)	\
-	};									\
-	DT_INST_FOREACH_CHILD_STATUS_OKAY_VARGS(i, DEFINE_CLOCK_SOURCES, i)
+#define DEFINE_LOOKUP_TABLES(instance_index)                                                    \
+	static const entity_type_t entity_types_##instance_index[] = {                          \
+		DT_INST_FOREACH_CHILD_STATUS_OKAY(instance_index, DEFINE_ENTITY_TYPES)          \
+	};                                                                                      \
+	static const uint16_t ep_indexes_##instance_index[] = {                                 \
+		DT_INST_FOREACH_CHILD_STATUS_OKAY(instance_index, DEFINE_AS_EP_INDEXES)         \
+	};                                                                                      \
+	static const uint16_t fb_indexes_##instance_index[] = {                                 \
+		DT_INST_FOREACH_CHILD_STATUS_OKAY(instance_index, DEFINE_AS_FB_INDEXES)         \
+	};                                                                                      \
+	static const uint8_t as_terminals_##instance_index[] = {                                \
+		DT_INST_FOREACH_CHILD_STATUS_OKAY(instance_index, DEFINE_AS_TERMINALS)          \
+	};                                                                                      \
+	DT_INST_FOREACH_CHILD_STATUS_OKAY_VARGS(instance_index, DEFINE_CLOCK_SOURCES, instance_index)
 
 #define DEFINE_UAC2_CLASS_DATA(inst)						\
 	VALIDATE_INSTANCE(DT_DRV_INST(inst))					\
@@ -1425,21 +1425,21 @@ static size_t clock_frequencies(struct usbd_class_data *const c_data,
 	const struct device *dev = usbd_class_get_private(c_data);
 	size_t count;
 
-#define GET_FREQUENCY_TABLE(node, i)						\
-	IF_ENABLED(DT_NODE_HAS_COMPAT(node, zephyr_uac2_clock_source), (	\
-		} else if (id == ENTITY_ID(node)) {				\
-			*frequencies = FREQUENCY_TABLE_NAME(node, i);		\
-			count = ARRAY_SIZE(FREQUENCY_TABLE_NAME(node, i));	\
+#define GET_FREQUENCY_TABLE(node, instance_index)                                               \
+	IF_ENABLED(DT_NODE_HAS_COMPAT(node, zephyr_uac2_clock_source), (                        \
+		} else if (id == ENTITY_ID(node)) {                                             \
+			*frequencies = FREQUENCY_TABLE_NAME(node, instance_index);              \
+			count = ARRAY_SIZE(FREQUENCY_TABLE_NAME(node, instance_index));         \
 	))
 
 	if (0) {
-#define SELECT_FREQUENCY_TABLE(i)						\
-	} else if (dev == DEVICE_DT_GET(DT_DRV_INST(i))) {			\
-		if (0) {							\
-			DT_INST_FOREACH_CHILD_VARGS(i, GET_FREQUENCY_TABLE, i)	\
-		} else {							\
-			*frequencies = NULL;					\
-			count = 0;						\
+#define SELECT_FREQUENCY_TABLE(instance_index)                                                  \
+	} else if (dev == DEVICE_DT_GET(DT_DRV_INST(instance_index))) {                         \
+		if (0) {                                                                        \
+			DT_INST_FOREACH_CHILD_VARGS(instance_index, GET_FREQUENCY_TABLE, instance_index) \
+		} else {                                                                        \
+			*frequencies = NULL;                                                    \
+			count = 0;                                                              \
 		}
 DT_INST_FOREACH_STATUS_OKAY(SELECT_FREQUENCY_TABLE)
 	} else {

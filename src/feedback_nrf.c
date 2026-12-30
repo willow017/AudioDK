@@ -102,10 +102,10 @@ struct feedback_ctx *feedback_init(void)
 		.interrupt_priority = NRFX_TIMER_DEFAULT_CONFIG_IRQ_PRIORITY,
 		.p_context = NULL,
 	};
-	uint32_t tsk1 = nrfx_timer_capture_task_address_get(&feedback_timer_instance,
+	uint32_t sof_capture_task = nrfx_timer_capture_task_address_get(&feedback_timer_instance,
 							    FEEDBACK_TIMER_USBD_SOF_CAPTURE);
-	uint32_t tsk2 = nrfx_timer_task_address_get(&feedback_timer_instance, NRF_TIMER_TASK_CLEAR);
-	uint32_t tsk3 = nrfx_timer_capture_task_address_get(&feedback_timer_instance,
+	uint32_t timer_clear_task = nrfx_timer_task_address_get(&feedback_timer_instance, NRF_TIMER_TASK_CLEAR);
+	uint32_t frame_capture_task = nrfx_timer_capture_task_address_get(&feedback_timer_instance,
 							    FEEDBACK_TIMER_I2S_FRAMESTART_CAPTURE);
 
 	feedback_target_init();
@@ -119,17 +119,17 @@ struct feedback_ctx *feedback_init(void)
 	}
 
 	/* Subscribe TIMER CAPTURE task to USBD SOF event */
-	err = nrfx_gppi_conn_alloc(USB_SOF_EVENT_ADDRESS, tsk1, &usbd_sof_gppi_handle);
+	err = nrfx_gppi_conn_alloc(USB_SOF_EVENT_ADDRESS, sof_capture_task, &usbd_sof_gppi_handle);
 	if (err < 0) {
 		LOG_ERR("gppi_channel_alloc failed with: %d\n", err);
 		return &fb_ctx;
 	}
 
-	nrfx_gppi_ep_attach(tsk2, usbd_sof_gppi_handle);
+	nrfx_gppi_ep_attach(timer_clear_task, usbd_sof_gppi_handle);
 	nrfx_gppi_conn_enable(usbd_sof_gppi_handle);
 
 	/* Subscribe TIMER CAPTURE task to I2S FRAMESTART event */
-	err = nrfx_gppi_conn_alloc(I2S_FRAMESTART_EVENT_ADDRESS, tsk3, &i2s_framestart_gppi_handle);
+	err = nrfx_gppi_conn_alloc(I2S_FRAMESTART_EVENT_ADDRESS, frame_capture_task, &i2s_framestart_gppi_handle);
 	if (err < 0) {
 		LOG_ERR("gppi_conn_alloc failed with: %d\n", err);
 		return &fb_ctx;

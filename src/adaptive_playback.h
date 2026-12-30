@@ -16,8 +16,8 @@ struct adaptive_playback {
 	bool primed;
 };
 
-void playback_reset(struct adaptive_playback *p);
+void playback_reset(struct adaptive_playback *playback);
 /* False indicates an overrun. The latest complete packet is retained. */
-bool playback_push(struct adaptive_playback *p, const int16_t *pcm, unsigned frames);
+bool playback_push(struct adaptive_playback *playback, const int16_t *pcm, unsigned frames);
 /* Always fills the DMA block. False indicates a running stream underrun. */
-bool playback_render(struct adaptive_playback *p, int16_t *out, unsigned frames);
+bool playback_render(struct adaptive_playback *playback, int16_t *output_pcm, unsigned frames);

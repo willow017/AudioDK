@@ -39,15 +39,15 @@ struct headset {
 	bool unconfirmed_hook;
 };
 
-static inline bool headset_muted(const struct headset *h)
+static inline bool headset_muted(const struct headset *headset)
 {
-	return h->local_mute || h->host_mute;
+	return headset->local_mute || headset->host_mute;
 }
 
 /* Invoked only by the control thread. Consumer events include a release. */
 bool headset_send(enum report_id id, uint16_t value);
-uint16_t headset_phone_bits(const struct headset *h);
-void headset_recording(struct headset *h, bool active);
-void headset_host_status(struct headset *h, uint16_t leds);
-void headset_key(struct headset *h, enum button key, bool down, int64_t now);
-void headset_tick(struct headset *h, int64_t now);
+uint16_t headset_phone_bits(const struct headset *headset);
+void headset_recording(struct headset *headset, bool active);
+void headset_host_status(struct headset *headset, uint16_t leds);
+void headset_key(struct headset *headset, enum button key, bool pressed, int64_t now_ms);
+void headset_tick(struct headset *headset, int64_t now_ms);
