@@ -35,6 +35,7 @@ compile_commands.json
 .idea/
 *.swp
 *~
+.clangd
 
 # =========================
 # macOS / Windows
@@ -82,6 +83,7 @@ credentials.json
 
 # Tests
 /tests/
+/tools/
 
 # Doc
 /doc/
