@@ -3,13 +3,22 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-enum report_id { CONSUMER = 1, PHONE, HOST_LEDS, VENDOR_CALL };
+enum report_id { CONSUMER = 1, PHONE = 2 };
 enum consumer_bits {
 	VOL_UP = 1, VOL_DOWN = 2, SPEAKER_MUTE = 4, PLAY_PAUSE = 8,
 	NEXT_TRACK = 16, PREVIOUS_TRACK = 32
 };
-enum phone_bits { HOOK = 1, PHONE_MUTE = 2, HOLD = 4 };
-enum host_bits { LED_MUTE = 1, LED_HOOK = 2, LED_RING = 4, LED_HOLD = 8 };
+enum phone_bits { HOOK = 1, PHONE_MUTE = 1 << 3, PHONE_FLASH = 1 << 4, DECLINE = 1 << 11 };
+enum host_bits {
+	LED_HOOK = 1, LED_MUTE = 2, LED_RING = 4, LED_HOLD = 8,
+	LED_MIC = 16, LED_ONLINE = 32, RINGER = 64
+};
+
+/* Return the follow-up state after a momentary button event. */
+static inline uint16_t headset_release(enum report_id id, uint16_t value)
+{
+	return id == PHONE ? value & HOOK : 0;
+}
 enum button { DOWN_KEY, UP_KEY, MEDIA_KEY, MIC_KEY, CALL_KEY, BUTTON_COUNT };
 enum call_state { IDLE, RINGING, ACTIVE, HELD };
 enum call_request { NONE, ANSWER, REJECT, END_CALL, PAUSE_CALL, RESUME_CALL };
@@ -24,7 +33,7 @@ struct headset {
 	int64_t second_click_until;
 	bool second_click;
 	uint8_t media_clicks;
-	uint8_t sequence;
+	bool unconfirmed_hook;
 };
 
 static inline bool headset_muted(const struct headset *h)

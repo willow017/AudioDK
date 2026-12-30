@@ -11,21 +11,23 @@ static void cancel_click(struct headset *h)
 void headset_host_status(struct headset *h, uint16_t leds)
 {
 	enum call_state next = IDLE;
+	bool ringing = (leds & (LED_RING | RINGER)) != 0;
 
 	/* Never reject a waiting call by dropping an existing active call. */
 	if (leds & LED_HOLD) {
 		next = HELD;
 	} else if (leds & LED_HOOK) {
 		next = ACTIVE;
-	} else if (leds & LED_RING) {
+	} else if (ringing) {
 		next = RINGING;
 	}
-	bool waiting = (leds & LED_RING) && next != RINGING;
+	bool waiting = ringing && next != RINGING;
 
 	if (waiting != h->call_waiting) {
 		cancel_click(h);
 		h->call_waiting = waiting;
 	}
+	h->unconfirmed_hook = false;
 	h->host_mute = (leds & LED_MUTE) != 0;
 	if (next != h->call) {
 		cancel_click(h);
@@ -36,18 +38,12 @@ void headset_host_status(struct headset *h, uint16_t leds)
 
 uint16_t headset_phone_bits(const struct headset *h)
 {
-	bool hook = h->call == ACTIVE || h->call == HELD;
-	bool held = h->call == HELD;
-
-	switch (h->pending) {
-	case ANSWER: hook = true; break;
-	case END_CALL: hook = held = false; break;
-	case PAUSE_CALL: held = true; break;
-	case RESUME_CALL: held = false; break;
-	default: break;
+	/* GET_REPORT and idle repeats must never replay relative actions. */
+	if (h->pending == END_CALL) {
+		return 0;
 	}
-	return (hook ? HOOK : 0) | (held ? HOLD : 0) |
-	       (headset_muted(h) ? PHONE_MUTE : 0);
+	return (h->pending == ANSWER || h->call == ACTIVE || h->call == HELD ||
+		h->unconfirmed_hook) ? HOOK : 0;
 }
 
 static void request(struct headset *h, enum call_request action, int64_t now)
@@ -55,19 +51,28 @@ static void request(struct headset *h, enum call_request action, int64_t now)
 	cancel_click(h);
 	h->pending = action;
 	h->confirm_at = now + CONFIG_DK_CALL_CONFIRM_TIMEOUT_MS;
-	/* Drop means disconnect active call. Rejection requires host integration. */
-	bool queued = action == REJECT ?
-		headset_send(VENDOR_CALL, 0x03 | (++h->sequence << 8)) :
-		headset_send(PHONE, headset_phone_bits(h));
+	uint16_t bits = headset_phone_bits(h);
 
-	if (!queued) {
+	if (action == REJECT) {
+		bits = DECLINE;
+	} else if (action == PAUSE_CALL || action == RESUME_CALL) {
+		bits |= PHONE_FLASH;
+	}
+	if (!headset_send(PHONE, bits)) {
+		h->pending = NONE;
+	} else if (h->call == IDLE) {
+		/* Some clients omit Ring and/or Off Hook. A second click after
+		 * the multi-click window must still be able to put the hook down.
+		 * Never infer a confirmed call or change LEDs from this fallback.
+		 */
+		h->unconfirmed_hook = action == ANSWER;
 		h->pending = NONE;
 	}
 }
 
 static void handle_call_key(struct headset *h, bool down, int64_t now)
 {
-	if (h->pending != NONE || h->call == IDLE || h->call_waiting) {
+	if (h->pending != NONE || h->call_waiting) {
 		cancel_click(h);
 		return;
 	}
@@ -75,7 +80,7 @@ static void handle_call_key(struct headset *h, bool down, int64_t now)
 		h->second_click = h->second_click_until != 0;
 		h->second_click_until = 0;
 		h->deadline[CALL_KEY] = now + CONFIG_DK_KEY_LONG_PRESS_MS;
-	} else if (h->call != RINGING) {
+	} else if (h->call == ACTIVE || h->call == HELD || h->unconfirmed_hook) {
 		request(h, END_CALL, now);
 	} else if (h->second_click) {
 		request(h, REJECT, now);
@@ -110,7 +115,7 @@ void headset_key(struct headset *h, enum button key, bool down, int64_t now)
 			/* Local privacy mute survives unrelated or stale host reports. */
 			h->local_mute = !headset_muted(h);
 			h->host_mute = false;
-			headset_send(PHONE, headset_phone_bits(h));
+			headset_send(PHONE, headset_phone_bits(h) | PHONE_MUTE);
 		}
 		break;
 	case MEDIA_KEY:

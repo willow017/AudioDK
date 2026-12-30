@@ -40,7 +40,7 @@ UDC_STATIC_BUF_DEFINE(wire, 3);
 
 /* Odd sessions are configured. Invalidate queued events across USB resets. */
 static atomic_t session, mic_muted, host_leds, phone, overflow;
-static atomic_t idle_ms[VENDOR_CALL + 1];
+static atomic_t idle_ms[PHONE + 1];
 static atomic_val_t control_session;
 
 bool headset_mic_muted(void)
@@ -82,8 +82,8 @@ static void on_ready(const struct device *dev, bool ready)
 	if (ready != (bool)(atomic_get(&session) & 1)) {
 		atomic_inc(&session);
 		atomic_clear(&host_leds);
-		atomic_set(&phone, headset_mic_muted() ? PHONE_MUTE : 0);
-		for (int i = 1; i <= VENDOR_CALL; i++) {
+		atomic_clear(&phone);
+		for (int i = 1; i <= PHONE; i++) {
 			atomic_clear(&idle_ms[i]);
 		}
 		post((struct event){.type = LINK});
@@ -96,11 +96,11 @@ static int get_report(const struct device *dev, uint8_t type, uint8_t id,
 {
 	uint16_t value = 0;
 
-	if (type == HID_REPORT_TYPE_OUTPUT && id == HOST_LEDS) {
+	if (type == HID_REPORT_TYPE_OUTPUT && id == PHONE) {
 		value = atomic_get(&host_leds);
 	} else if (type == HID_REPORT_TYPE_INPUT && id == PHONE) {
 		value = atomic_get(&phone);
-	} else if (type != HID_REPORT_TYPE_INPUT || (id != CONSUMER && id != VENDOR_CALL)) {
+	} else if (type != HID_REPORT_TYPE_INPUT || id != CONSUMER) {
 		return -ENOTSUP;
 	}
 	uint8_t data[3] = {id};
@@ -114,7 +114,7 @@ static int get_report(const struct device *dev, uint8_t type, uint8_t id,
 static int set_report(const struct device *dev, uint8_t type, uint8_t id,
 		      uint16_t len, const uint8_t *buf)
 {
-	if (type != HID_REPORT_TYPE_OUTPUT || id != HOST_LEDS) {
+	if (type != HID_REPORT_TYPE_OUTPUT || id != PHONE) {
 		return -ENOTSUP;
 	}
 	/* EP0 carries the ID in wValue. Accept hosts also prefixing the data. */
@@ -123,7 +123,7 @@ static int set_report(const struct device *dev, uint8_t type, uint8_t id,
 	} else if (len != 2) {
 		return -EINVAL;
 	}
-	uint16_t leds = sys_get_le16(buf) & 0x0f;
+	uint16_t leds = sys_get_le16(buf) & 0x7f;
 
 	atomic_set(&host_leds, leds);
 	post((struct event){.type = STATUS, .value = leds});
@@ -132,8 +132,8 @@ static int set_report(const struct device *dev, uint8_t type, uint8_t id,
 
 static void set_idle(const struct device *dev, uint8_t id, uint32_t duration)
 {
-	for (int i = 1; i <= VENDOR_CALL; i++) {
-		if (i != HOST_LEDS && (!id || i == id)) {
+	for (int i = 1; i <= PHONE; i++) {
+		if (!id || i == id) {
 			atomic_set(&idle_ms[i], duration);
 		}
 	}
@@ -144,7 +144,7 @@ static void set_idle(const struct device *dev, uint8_t id, uint32_t duration)
 
 static uint32_t get_idle(const struct device *dev, uint8_t id)
 {
-	return id <= VENDOR_CALL ? atomic_get(&idle_ms[id]) : 0;
+	return id <= PHONE ? atomic_get(&idle_ms[id]) : 0;
 }
 
 static const struct hid_device_ops ops = {
@@ -189,16 +189,21 @@ static void transmit(atomic_val_t link, uint8_t id, uint16_t value)
 
 static void tx_thread(void *a, void *b, void *c)
 {
-	int64_t last[VENDOR_CALL + 1] = {0};
+	int64_t last[PHONE + 1] = {0};
 	struct message msg;
 	k_timeout_t wait = K_FOREVER;
 
 	for (;;) {
 		if (k_msgq_get(&reports, &msg, wait) == 0 && msg.id &&
 		    msg.session == atomic_get(&session)) {
+			uint16_t release = headset_release(msg.id, msg.value);
+
+			if (msg.id == PHONE) {
+				LOG_INF("Phone IN 02 %02x %02x", msg.value & 0xff, msg.value >> 8);
+			}
 			transmit(msg.session, msg.id, msg.value);
-			if (msg.id == CONSUMER) {
-				transmit(msg.session, CONSUMER, 0);
+			if (release != msg.value) {
+				transmit(msg.session, msg.id, release);
 			}
 			last[msg.id] = k_uptime_get();
 		}
@@ -209,7 +214,7 @@ static void tx_thread(void *a, void *b, void *c)
 			continue;
 		}
 		int64_t next = INT64_MAX;
-		for (int id = 1; id <= VENDOR_CALL; id++) {
+		for (int id = 1; id <= PHONE; id++) {
 			int rate = atomic_get(&idle_ms[id]);
 
 			if (!rate) {
