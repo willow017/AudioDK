@@ -10,6 +10,7 @@
 LOG_MODULE_REGISTER(dk_codec, LOG_LEVEL_INF);
 
 static cs47l63_t chip;
+static uint32_t codec_led_config;
 static atomic_t requested_paths, codec_stopped;
 #define HP_PATH BIT(0)
 #define MIC_PATH BIT(1)
@@ -44,7 +45,17 @@ static int apply_register_table(const uint32_t table[][2], size_t entry_count)
         } else {
             int rc;
 
-            rc = write_codec_register(table[entry_index][0], table[entry_index][1]);
+            uint32_t address = table[entry_index][0];
+            uint32_t value = table[entry_index][1];
+
+            /* The SDK turns the CODEC LED on at boot. Keep its GPIO setup
+             * but start with the level low to avoid a flash before capture.
+             */
+            if (table == GPIO_configuration && address == CS47L63_GPIO10_CTRL1) {
+                codec_led_config = value & ~CS47L63_GP10_LVL;
+                value = codec_led_config;
+            }
+            rc = write_codec_register(address, value);
 
             if (rc) {
                 return rc;
@@ -186,10 +197,19 @@ static void mic_update(struct k_work *work)
     key = k_spin_lock(&mic_lock);
     bool changed = enable != mic_requested();
 
-    mic.powered = enable && !rc && !changed;
+    bool mic_enabled = enable && !rc && !changed;
+    mic.powered = mic_enabled;
     /* Drain queued RX and in-flight DMA blocks before exposing samples. */
     mic.discard = CONFIG_I2S_NRFX_RX_BLOCK_COUNT + 2;
     k_spin_unlock(&mic_lock, key);
+
+    /* GPIO10 follows completed PDM transitions. LED errors are logged by
+     * write_codec_register and must not change the audio retry policy.
+     */
+    if (!changed && !rc) {
+        uint32_t led_value = codec_led_config | (mic_enabled ? CS47L63_GP10_LVL : 0);
+        write_codec_register(CS47L63_GPIO10_CTRL1, led_value);
+    }
 
     if (changed) {
         k_work_reschedule(&mic_work, K_NO_WAIT);
